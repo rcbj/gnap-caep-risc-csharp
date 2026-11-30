@@ -30,6 +30,21 @@ var done = client.FinishRedirect(query, new[] { started.Pending.Id });
 
 `ConfigLoader.Resolve` loads the same document without starting a grant.
 
+`RequestClientGrant(access)` asks for a client-only grant (RFC 9635 section 1.6.2): the application acting as itself, with no interaction and no subject. A Shared Signals receiver polls with that grant, never with a signed-in person's. iya-sts issues it when the application is marked `gnapSkipInteraction` (the setup script sets it).
+
+## Thread safety
+
+Build **one `GnapClient` and one `SignalsReceiver` per process** and share them across every request thread. Each browser's state (its pending grant ids, its grant) belongs in that browser's own session, never in a shared field.
+
+| Object | Shared across threads? | |
+|---|---|---|
+| `GnapClient` | Yes | `RequestGrant`, `RequestClientGrant`, `FinishRedirect`, `FinishPush`, `Call`, `Rotate`, `Revoke` and `Decide` may run at once. An interaction finish is claimed under one lock: of several finishes of one interaction presented at once, exactly one continues the grant. Pending grants are per process, so a load balancer must send a browser's callback to the process that started its sign-in, or each process must be able to finish it. |
+| `SignalsReceiver` | Yes | `Track`, `Untrack`, `On`, `PollOnce`, `Start` and `Stop` may run at once. |
+| `Http` | Yes | One `HttpClient` per trust setting and host, reused for every call, its connections recycled every two minutes. `Send` blocks the calling thread; `SendAsync` does not. |
+| `Grant`, `Pending`, `Finished` | No | Values for one sign-in. |
+
+The client's calls are synchronous: `FinishRedirect` and `FinishPush` block the calling thread for the continuation request, and for the grant's `wait` (at most `maxWaitSec`) when the server asks the client to wait. In ASP.NET Core, call them from a handler that may block, or wrap them in `Task.Run`.
+
 ## Signals
 
 `signals` omitted or `true` keeps CAEP and RISC on. The resolved configuration omits the key, fills `ssf` from `ssf.transmitter` or `transmitterIssuer`, and asks for `ssf.read` and `ssf.manage` when `access` does not say otherwise.

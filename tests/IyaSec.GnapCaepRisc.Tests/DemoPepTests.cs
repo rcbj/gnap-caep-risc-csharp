@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Http;
 namespace IyaSec.Gnap.Tests;
 
 /// <summary>The demo's PEP-protected pages: 401 signed out, and every PEP failure a 403.</summary>
+[Collection("GNAP_CONFIG")]
 public class DemoPepTests
 {
     [Fact]
