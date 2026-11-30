@@ -362,6 +362,22 @@ def plan_for(files, base, test_user, key_json):
                 "why": f"put {test_user} in {role['group']}",
                 "body": {"group": role["group"], "member": test_user},
             })
+        # attr1, which GET /attribute-protected is decided on, with or without
+        # --pep (set_test_attribute); listed here so --dry-run shows it.
+        calls.append({
+            "method": "POST",
+            "path": f"{base}/admin-api/policies/define-person-attribute",
+            "when": "attribute",
+            "why": f"define the realm's custom attribute {TEST_ATTRIBUTE} (unless it is defined), with an admin:security token",
+            "body": {"name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False},
+        })
+        calls.append({
+            "method": "POST",
+            "path": f"{base}/admin-api/users/set-attribute",
+            "when": "attribute",
+            "why": f"give {test_user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}",
+            "body": {"user": test_user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE},
+        })
     return calls
 
 
@@ -553,6 +569,25 @@ def pep_plan(files, base, name, mode):
         f"POST {base}/admin-api/applications/add  # {PEP_EVENT} in ssfAllowedEvents, only if {app} restricts them",
         f'# write "pep": {{"name": "{name}", "mode": "{mode}", "assertionKey": "{PEP_KEY}"}} into the configuration',
     ]
+
+
+def apply_existing(api, plan, base):
+    """Sends the plan's `exists` calls for an application that is already registered.
+
+    A single-valued attribute that `/applications/add` does not take is SET
+    instead, as the Rust script does; without this a second run against the
+    same iya-sts stopped there.
+    """
+    for call in plan:
+        if call["when"] != "exists":
+            continue
+        added = api(call["path"][len(f"{base}/admin-api"):], call["body"])
+        errors = " ".join(_errors(added["body"]))
+        if not added["body"].get("ok") and "not one of the" in errors and call["path"].endswith("/applications/add"):
+            added = api("/applications/set", call["body"])
+            errors = " ".join(_errors(added["body"]))
+        if not added["body"].get("ok") and "already" not in errors.lower():
+            raise RuntimeError(f"{call['why']}: refused: {json.dumps(added['body'])[:400]}")
 
 
 def set_test_attribute(api, user):
@@ -886,13 +921,7 @@ def main(argv=None):
         print(f"Registered {files['application']}. The key is the one in the configuration; it was not written here.")
     elif any("already in this registry" in item.lower() for item in _errors(created["body"])):
         print(f"{files['application']} is already registered; adding the demo's values. The registered key is unchanged.")
-        for call in plan:
-            if call["when"] != "exists":
-                continue
-            added = api(call["path"][len(f"{base}/admin-api"):], call["body"])
-            errors = " ".join(_errors(added["body"]))
-            if not added["body"].get("ok") and "already" not in errors.lower():
-                raise RuntimeError(f"{call['why']}: refused: {json.dumps(added['body'])[:400]}")
+        apply_existing(api, plan, base)
     else:
         raise RuntimeError(f"iya-sts refused to create {files['application']}: {json.dumps(created['body'])[:500]}")
     if files["keyProof"] == "mtls" and mtls_trust_is_pki(api):
@@ -957,8 +986,9 @@ def main(argv=None):
                 raise RuntimeError(f"adding {args['test_user']} to a group was refused: {json.dumps(added['body'])[:300]}")
             group = call["body"].get("group")
             print(f"{args['test_user']} {'was already' if added['body'].get('changed') is False else 'is now'} in {group}.")
-        if args["pep"]:
-            set_test_attribute(api, args["test_user"])
+        # attr1 always, as the Rust script: /attribute-protected is a page of
+        # the demo whether or not this run sets up the PEP.
+        set_test_attribute(api, args["test_user"])
     if args["pep"]:
         setup_pep(api, files, args["config"], args["pep_name"], args["pep"])
     print(f"application: {files['application']}")

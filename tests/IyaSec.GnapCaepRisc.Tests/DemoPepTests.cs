@@ -30,7 +30,7 @@ public class DemoPepTests
             var gsid = placing.Response.Headers.SetCookie.ToString().Split(';')[0];
             Assert.StartsWith("gsid=", gsid);
 
-            foreach (var (action, type, id) in new[] { ("read", "attribute-protected", ""), ("read", "order", "42"), ("write", "order", "42") })
+            foreach (var (action, type, id) in new[] { ("read", "attribute-protected", "attr1"), ("read", "order", "42"), ("write", "order", "42") })
             {
                 var ctx = Context(gsid);
                 await demo.Guard(ctx, c => demo.Protected(c, action, type, id));

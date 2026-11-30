@@ -10,25 +10,27 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
-# IyaSec.IyaPep 0.1.0 is packed from this commit into /nupkg. The package project
-# sets IsPackable=false; -p:IsPackable=true still produces the nupkg. The engine
-# is not vendored into this tree. A fetch that fails is left failed.
+# IyaSec.IyaPep is packed here from the commit iya-pep.commit names (scripts/pack_iya_pep.sh). The engine
+# is not vendored into this tree, and a missing package fails this build. The suite runs twice: with the
+# embedded PEP (-p:IyaPep=true), where the PEP tests run and none skips, and then without it, where a pep
+# section must be refused.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
- && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
- && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -p:IsPackable=true -o /nupkg --nologo
+COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
+RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
 WORKDIR /src
 COPY . .
-RUN dotnet test --nologo && python3 -m unittest discover -s scripts -p 'test_*.py' -v
+RUN dotnet test --nologo -p:IyaPep=true \
+ && find . -type d \( -name bin -o -name obj \) -prune -exec rm -rf {} + \
+ && dotnet test --nologo \
+ && python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
- && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
- && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -p:IsPackable=true -o /nupkg --nologo
+COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
+RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
 WORKDIR /src
 COPY . .
-RUN dotnet publish demo/IyaSec.GnapCaepRisc.Demo/IyaSec.GnapCaepRisc.Demo.csproj -c Release -o /out --nologo
+RUN dotnet publish demo/IyaSec.GnapCaepRisc.Demo/IyaSec.GnapCaepRisc.Demo.csproj -c Release -o /out --nologo -p:IyaPep=true
 
 # The runtime without the demo: python3 for the scripts, openssl for the client key.
 # scripts/live_iya_sts.py makes the key in this stage (`--target tools`) before the install script runs,

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+// The embedded PEP's tests: built with -p:IyaPep=true (Directory.Build.props).
+#if IYA_PEP
+
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using IyaSec.IyaPep;
@@ -407,6 +410,119 @@ public class PepTests
         }
     }
 
+    /// <summary>As Rust's subject_for: acr and amr from the person when the claims lack them.</summary>
+    [Fact]
+    public void TheSubjectCarriesAcrAndAmrFromThePerson()
+    {
+        var bare = new Person
+        {
+            Sub = "sub", Uid = "ada", Claims = new JsonObject { ["username"] = "ada" },
+            Acr = "urn:example:mfa", Amr = new List<string> { "pwd", "otp" }
+        };
+        var subject = EmbeddedPep.SubjectFor(bare);
+        Assert.Equal("ada", subject.Id);
+        Assert.Equal("urn:example:mfa", subject.Properties.Get("acr").Text);
+        Assert.Equal("[\"pwd\",\"otp\"]", subject.Properties.Get("amr").Dump());
+        // The verified assertion's own claims win over the person's.
+        var claimed = new Person
+        {
+            Sub = "sub", Uid = "ada",
+            Claims = new JsonObject { ["acr"] = "urn:example:loa2", ["amr"] = new JsonArray("hwk") },
+            Acr = "urn:example:mfa", Amr = new List<string> { "pwd" }
+        };
+        var kept = EmbeddedPep.SubjectFor(claimed);
+        Assert.Equal("urn:example:loa2", kept.Properties.Get("acr").Text);
+        Assert.Equal("[\"hwk\"]", kept.Properties.Get("amr").Dump());
+        // Neither, and nothing is invented.
+        var none = EmbeddedPep.SubjectFor(new Person { Sub = "sub", Claims = new JsonObject() });
+        Assert.Null(none.Properties.Get("acr"));
+        Assert.Null(none.Properties.Get("amr"));
+    }
+
+    /// <summary>The demo's /attribute-protected asks about attribute-protected:attr1, as the Rust demo does.</summary>
+    [Fact]
+    public async Task TheAttributePageAsksAboutAttr1()
+    {
+        var resources = new List<string>();
+        var gate = new object();
+        var stub = Loopback.Start(async ctx =>
+        {
+            var path = (ctx.Request.Path.Value ?? "/").Split('?')[0];
+            var method = ctx.Request.Method;
+            if (method == "POST" && path == "/oauth2/token")
+            {
+                await Json(ctx, 200, "{\"access_token\":\"pep-token\",\"token_type\":\"DPoP\",\"expires_in\":300}");
+                return;
+            }
+            if (method == "POST" && path == "/xacml/pep/register")
+            {
+                await Json(ctx, 201, "{\"registered\":true}");
+                return;
+            }
+            if (method == "POST" && path == "/xacml/pep/heartbeat")
+            {
+                await Json(ctx, 200, "{\"acknowledged\":true,\"current\":true}");
+                return;
+            }
+            if (method == "GET" && path == "/xacml/pep/authzen-catalogue")
+            {
+                await Json(ctx, 200, "{\"syncToken\":\"c1\",\"rows\":[],\"settings\":{}}");
+                return;
+            }
+            if (method == "POST" && path == "/access/v1/evaluation")
+            {
+                using var reader = new StreamReader(ctx.Request.Body);
+                var body = JsonNode.Parse(await reader.ReadToEndAsync());
+                lock (gate) resources.Add(body?["resource"]?["type"]?.GetValue<string>() + ":" + body?["resource"]?["id"]?.GetValue<string>());
+                await Json(ctx, 200, "{\"decision\":true}");
+                return;
+            }
+            await Json(ctx, 404, "{\"error\":\"not_found\"}");
+        });
+        var directory = Directory.CreateTempSubdirectory("gnap-demo-attr-");
+        var before = Environment.GetEnvironmentVariable("GNAP_CONFIG");
+        try
+        {
+            var clientKey = TestCrypto.SelfSigned("app", null, null);
+            var pepKey = TestCrypto.SelfSigned("pep", null, null);
+            var key = Path.Combine(directory.FullName, "pep-key.pem");
+            File.WriteAllText(key, pepKey.KeyPem);
+            var config = Path.Combine(directory.FullName, "gnap.json");
+            File.WriteAllText(config, new JsonObject
+            {
+                ["grantEndpoint"] = "https://idp.example/gnap",
+                ["application"] = "app",
+                ["privateKey"] = clientKey.KeyPem,
+                ["keyProof"] = "httpsig",
+                ["pep"] = new JsonObject
+                {
+                    ["name"] = "pep-test", ["mode"] = "central", ["assertionKey"] = key,
+                    ["pdpUrl"] = stub.Base, ["signals"] = false
+                }
+            }.ToJsonString());
+            Environment.SetEnvironmentVariable("GNAP_CONFIG", config);
+            var demo = new DemoApp("", false, "3000");
+            var placing = new DefaultHttpContext();
+            placing.Response.Body = new MemoryStream();
+            await demo.Place(placing, new Grant { Subject = new Person { Sub = "alice", Uid = "alice", Claims = new JsonObject() } }, "");
+            var gsid = placing.Response.Headers.SetCookie.ToString().Split(';')[0];
+            var ctx = new DefaultHttpContext();
+            ctx.Response.Body = new MemoryStream();
+            ctx.Request.Headers.Cookie = gsid;
+            await demo.Guard(ctx, demo.AttributeProtected);
+            var html = System.Text.Encoding.UTF8.GetString(((MemoryStream)ctx.Response.Body).ToArray());
+            lock (gate) Assert.True(resources.SequenceEqual(new[] { "attribute-protected:attr1" }), "asked about [" + string.Join(", ", resources) + "]: " + html);
+            Assert.Equal(200, ctx.Response.StatusCode);
+            Assert.Equal("attr1", DemoApp.AttributeResourceId);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GNAP_CONFIG", before);
+            stub.Stop();
+            try { directory.Delete(true); } catch { }
+        }
+    }
+
     static Person PersonOf(string sub, string uid, string preferred, JsonObject claims) => new()
     {
         Sub = sub,
@@ -697,3 +813,4 @@ public class PepTests
         }
     }
 }
+#endif

@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+// Compiled only with the embedded PEP (-p:IyaPep=true), as the Rust crate's
+// `pep` feature.
+#if IYA_PEP
+
 using System.Text.Json.Nodes;
 using IyaSec.IyaPep;
 
@@ -52,6 +56,17 @@ public static class EmbeddedPep
     {
         var claims = person?.Claims;
         var properties = claims == null ? JNode.Object() : JNode.Parse(JsonUtil.Dump(claims)) ?? JNode.Object();
+        // As Rust's subject_for: acr and amr from the person when the claims
+        // lack them, so a grant whose assertion did not carry them still sends
+        // what iya-sts said of the sign-in.
+        if (person != null && !string.IsNullOrEmpty(person.Acr) && properties.Get("acr") == null)
+            properties.Set("acr", JNode.FromString(person.Acr));
+        if (person != null && person.Amr != null && person.Amr.Count > 0 && properties.Get("amr") == null)
+        {
+            var amr = JNode.Array();
+            foreach (var method in person.Amr) amr.Items.Add(JNode.FromString(method));
+            properties.Set("amr", amr);
+        }
         return Subject.User(SubjectId(person), properties);
     }
 
@@ -146,3 +161,4 @@ public static class EmbeddedPep
         public bool OnPolicyEvent(JsonNode payload) => pep.OnPolicyEvent(payload == null ? JNode.Object() : JNode.Parse(JsonUtil.Dump(payload)) ?? JNode.Object());
     }
 }
+#endif

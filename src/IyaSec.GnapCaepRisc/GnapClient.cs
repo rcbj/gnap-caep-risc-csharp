@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 using System.Text.Json.Nodes;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.Gnap;
 
@@ -69,14 +71,18 @@ public sealed class GnapClient
 
     public Config Config { get; }
 
+#if IYA_PEP
     public Pep Pep => Config.Pep;
+#endif
 
     public GnapClient(Config config)
     {
         Config = config;
         subIds = new List<string>(config.SubIdFormats);
         assertions = new List<string>(config.AssertionFormats);
+#if IYA_PEP
         EmbeddedPep.Start(config.Pep);
+#endif
     }
 
     public static GnapClient FromFile(string path) => new(ConfigLoader.ReadFile(path));
@@ -210,6 +216,7 @@ public sealed class GnapClient
         RememberRevoked(grant.Continuation.Uri);
     }
 
+#if IYA_PEP
     public Decision Decide(Person person, Access access)
     {
         if (person == null) return Decision.Deny("the grant names no subject");
@@ -233,6 +240,7 @@ public sealed class GnapClient
             return Decision.Deny("the grant's access token has expired");
         return Decide(grant.Subject, access);
     }
+#endif
 
     public void RememberRevoked(string uri)
     {

@@ -31,7 +31,7 @@ app.MapGet("/login", ctx => demo.Guard(ctx, demo.Login));
 app.MapGet("/callback", ctx => demo.Guard(ctx, demo.Callback));
 app.MapPost("/logout", ctx => demo.Guard(ctx, demo.Logout));
 app.MapPost("/gnap/push", ctx => demo.Guard(ctx, demo.Push));
-app.MapGet("/attribute-protected", ctx => demo.Guard(ctx, c => demo.Protected(c, "read", "attribute-protected", "")));
+app.MapGet("/attribute-protected", ctx => demo.Guard(ctx, demo.AttributeProtected));
 app.MapGet("/orders/{id}", (string id, HttpContext ctx) => demo.Guard(ctx, c => demo.Protected(c, "read", "order", id)));
 app.MapPost("/orders/{id}", (string id, HttpContext ctx) => demo.Guard(ctx, c => demo.Protected(c, "write", "order", id)));
 app.MapGet("/pep-status", ctx => demo.Guard(ctx, demo.PepStatus));
@@ -131,6 +131,7 @@ sealed class DemoApp
             ["receiver"] = state,
             ["events"] = events
         };
+#if IYA_PEP
         var running = TryClient();
         if (running?.Pep != null)
         {
@@ -146,6 +147,9 @@ sealed class DemoApp
                 ["lastError"] = view["lastError"] as string ?? ""
             };
         }
+#else
+        body["pep"] = new JsonObject { ["enabled"] = false, ["why"] = "this demo was built without the embedded PEP (-p:IyaPep=true)" };
+#endif
         ctx.Response.ContentType = "application/json";
         ctx.Response.Headers.CacheControl = "no-store";
         ctx.Response.StatusCode = 200;
@@ -439,7 +443,9 @@ sealed class DemoApp
                 }
             });
             opened.AddSubjects = current.Config.AddSubjects;
+#if IYA_PEP
             if (current.Pep != null) opened.UsePep(EmbeddedPep.Signals(current.Pep));
+#endif
             opened.On("*", Remember);
             opened.Start();
         }
@@ -522,8 +528,12 @@ sealed class DemoApp
 
     bool PepOn()
     {
+#if IYA_PEP
         var current = TryClient();
         return current != null && current.Pep != null;
+#else
+        return false;
+#endif
     }
 
     // A signed-in page carries the top bar. An unsigned page is the same document with an empty header,
@@ -570,6 +580,7 @@ sealed class DemoApp
         var registered = false;
         var mode = "";
         var held = false;
+#if IYA_PEP
         var running = TryClient();
         if (running?.Pep != null)
         {
@@ -578,6 +589,7 @@ sealed class DemoApp
             registered = view["registered"] is bool flag && flag;
             held = view["holdsPolicy"] is bool policy && policy;
         }
+#endif
         var body = new JsonObject
         {
             ["registered"] = registered,
@@ -591,6 +603,12 @@ sealed class DemoApp
     // GET /attribute-protected is a read permitted when attr1 is abc123. GET /orders/{id} is a read
     // permitted when acr is present. POST /orders/{id} is a write, which the demo policy denies.
     // 401 with nobody signed in is asked before the PEP. Only a permit is 200; every PEP failure is 403.
+    // The resource is attr1, the attribute the policy reads, as the Rust demo asks (read on
+    // attribute-protected:attr1); an empty id named nothing a policy could match.
+    public const string AttributeResourceId = "attr1";
+
+    public Task AttributeProtected(HttpContext ctx) => Protected(ctx, "read", "attribute-protected", AttributeResourceId);
+
     public async Task Protected(HttpContext ctx, string action, string resourceType, string resourceId)
     {
         var opened = Session(ctx);
@@ -611,6 +629,13 @@ sealed class DemoApp
                 null, true, who, true);
             return;
         }
+#if !IYA_PEP
+        // Built without the embedded PEP: nothing can be decided, and only a
+        // Permit is ever a 200.
+        await Page(ctx, 403, "Forbidden",
+            "<h1>Not allowed</h1><p class=\"problem\">This demo was built without the embedded PEP.</p>",
+            null, true, who, true);
+#else
         var decision = current.DecideGrant(opened.Grant, EmbeddedPep.MakeAccess(action, resourceType, resourceId));
         var status = decision.HttpStatus;
         string text;
@@ -635,6 +660,7 @@ sealed class DemoApp
         var why = status == 200 ? "" : "<p>" + WebUtility.HtmlEncode(decision.Why ?? "") + "</p>";
         var body = "<h1>" + WebUtility.HtmlEncode(title) + "</h1><p>" + text + "</p>" + why;
         await Page(ctx, status, title, body, null, true, who, true);
+#endif
     }
 
     async Task Html(HttpContext ctx, int status, string title, string body, string cookie)

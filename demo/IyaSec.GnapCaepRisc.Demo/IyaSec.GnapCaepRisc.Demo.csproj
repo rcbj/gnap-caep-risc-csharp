@@ -2,9 +2,12 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="IyaSec.IyaPep" Version="0.1.0" />
     <ProjectReference Include="..\..\src\IyaSec.GnapCaepRisc\IyaSec.GnapCaepRisc.csproj" />
     <InternalsVisibleTo Include="IyaSec.GnapCaepRisc.Tests" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(IyaPep)' == 'true'">
+    <PackageReference Include="IyaSec.IyaPep" Version="$(IyaPepVersion)" />
   </ItemGroup>
 
   <PropertyGroup>
