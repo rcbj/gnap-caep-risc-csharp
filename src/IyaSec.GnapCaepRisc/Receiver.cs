@@ -3,7 +3,9 @@
 
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+#if IYA_PEP
 using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.Gnap;
 
@@ -66,8 +68,14 @@ public sealed class SignalsReceiver
     readonly HashSet<string> added = new();
     readonly HashSet<string> refused = new();
     readonly object mu = new();
+#if IYA_PEP
     IPepSignals pep;
     EventStream? pepStream;
+    bool HasPep => pep != null;
+#else
+    // Without the embedded PEP (-p:IyaPep=true) there is no PEP to tell.
+    static bool HasPep => false;
+#endif
     public bool AddSubjects { get; set; } = true;
     readonly object gate = new();
     JsonObject config;
@@ -114,6 +122,7 @@ public sealed class SignalsReceiver
         this.onEnd = onEnd;
     }
 
+#if IYA_PEP
     public void UsePep(IPepSignals next)
     {
         if (next == null || !EmbeddedPep.WantsEvents(next))
@@ -130,6 +139,7 @@ public sealed class SignalsReceiver
             catch (Exception err) { log.Error("ssf: the PEP refused a policy event: " + err.Message); }
         });
     }
+#endif
 
     public void Track(TrackedSession session)
     {
@@ -170,6 +180,7 @@ public sealed class SignalsReceiver
         Discover();
         Jwks(true);
         EnsureStream();
+#if IYA_PEP
         if (pep != null)
         {
             var delivers = Carries(Stream, "events_delivered");
@@ -178,15 +189,18 @@ public sealed class SignalsReceiver
             pepStream = carried ? EventStream.Requested : EventStream.Excluded;
             NotePep(pepStream.Value);
         }
+#endif
         var delivery = JsonUtil.Obj(Stream?["delivery"]);
         var endpoint = JsonUtil.Str(delivery?["endpoint_url"]);
         if (string.IsNullOrEmpty(endpoint)) throw new GnapException("ssf", "the stream has no poll endpoint_url");
+#if IYA_PEP
         if (AddSubjects && pep != null)
         {
             var application = pep.Application ?? "";
             if (application != "")
                 AddSubject(new JsonObject { ["format"] = "opaque", ["id"] = application }, "the application its PEP hears about");
         }
+#endif
         List<TrackedSession> existing;
         lock (mu) existing = index.Snapshot();
         foreach (var session in existing) SubjectAdded(session);
@@ -214,7 +228,7 @@ public sealed class SignalsReceiver
             running = false;
         }
         if (done != null) done.Wait();
-        NotePep(EventStream.Down);
+        NotePepDown();
     }
 
     public bool PollOnce()
@@ -236,9 +250,9 @@ public sealed class SignalsReceiver
         catch (Exception err)
         {
             mine.Err = err;
-            NotePep(EventStream.Down);
+            NotePepDown();
         }
-        if (mine.Err == null && pepStream != null) NotePep(pepStream.Value);
+        if (mine.Err == null) NotePepStream();
         lock (gate)
         {
             if (flight == mine) flight = null;
@@ -272,7 +286,7 @@ public sealed class SignalsReceiver
                     if (first) entered.Set();
                     return;
                 }
-                if (first && pep == null)
+                if (first && !HasPep)
                 {
                     first = false;
                     entered.Set();
@@ -586,6 +600,14 @@ public sealed class SignalsReceiver
         return new List<string> { value.ToJsonString() };
     }
 
+#if IYA_PEP
+    void NotePepDown() => NotePep(EventStream.Down);
+
+    void NotePepStream()
+    {
+        if (pepStream != null) NotePep(pepStream.Value);
+    }
+
     void NotePep(EventStream state)
     {
         if (pep == null) return;
@@ -602,6 +624,15 @@ public sealed class SignalsReceiver
             if (JsonUtil.Str(item) == ev) return true;
         return false;
     }
+#else
+    void NotePepDown()
+    {
+    }
+
+    void NotePepStream()
+    {
+    }
+#endif
 
     JsonObject SubjectOfSession(TrackedSession session)
     {

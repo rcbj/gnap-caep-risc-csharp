@@ -1,0 +1,18 @@
+<!-- SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC -->
+<!-- SPDX-License-Identifier: MIT -->
+<!--
+  The embedded iya-sts PEP (IyaSec.IyaPep) is OPTIONAL, as the Rust crate's
+  `pep` feature is. A plain build has none: it needs no package that nuget.org
+  lacks, and a configuration with a `pep` section is refused when the relying
+  party is created. `-p:IyaPep=true` builds it in (IYA_PEP), against the
+  IyaSec.IyaPep package packed from the commit iya-pep.commit names
+  (scripts/pack_iya_pep.sh into /nupkg, the only source nuget.config lets that
+  package come from). The test and demo images and publish.yml build with it.
+-->
+<Project>
+  <PropertyGroup>
+    <IyaPep Condition="'$(IyaPep)' == ''">false</IyaPep>
+    <IyaPepVersion>0.1.0</IyaPepVersion>
+    <DefineConstants Condition="'$(IyaPep)' == 'true'">$(DefineConstants);IYA_PEP</DefineConstants>
+  </PropertyGroup>
+</Project>

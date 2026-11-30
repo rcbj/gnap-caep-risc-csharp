@@ -18,7 +18,22 @@ The PEP never permits by default. A decision is a permit, a deny, or unavailable
 
 ## Install
 
-There is no feature flag and no vendored engine. The Docker `test` and demo `build` stages clone `https://github.com/rcbj/iya-pep-csharp.git`, check out commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692`, and `dotnet pack -p:IsPackable=true` that commit into `/nupkg`. The SDK image stays `mcr.microsoft.com/dotnet/sdk:10.0`. A fetch that fails is left failed; do not retry. `nuget.config` restores `IyaSec.IyaPep` 0.1.0 from `/nupkg` and everything else from nuget.org. A configuration without a `pep` section does not start a PEP. The engine is not copied into this repository.
+The engine is not copied into this repository. A configuration without a `pep` section does not start a PEP.
+
+## Building with the PEP
+
+The PEP is optional, as the Rust crate's `pep` feature is:
+
+- **A plain build has no PEP.** `dotnet build` needs nothing beyond nuget.org. A configuration with a `pep` section is refused when it is resolved: `pep is configured, and this build has no embedded PEP (build IyaSec.GnapCaepRisc with -p:IyaPep=true; see docs/remote-pep.md)`. A `pep: null` is no section. `ConfigLoader.PepBuilt` says which build this is. Without the PEP, `GnapClient.Pep`, `Decide` and `DecideGrant`, `EmbeddedPep` and `SignalsReceiver.UsePep` do not exist.
+- **`-p:IyaPep=true` builds it in** (the `IYA_PEP` constant, `Directory.Build.props`), against `IyaSec.IyaPep` packed from [iya-pep-csharp](https://github.com/rcbj/iya-pep-csharp) at the commit `iya-pep.commit` names. The pin is a full SHA, never a branch.
+
+  ```sh
+  sh scripts/pack_iya_pep.sh iya-pep.commit /nupkg
+  dotnet build -p:IyaPep=true
+  ```
+
+  `nuget.config` lets `IyaSec.IyaPep` come only from `/nupkg`, never from nuget.org.
+- **The images and the release build with it.** The test image runs the suite twice: with the PEP, where none of its tests is skipped, and then without it, where a `pep` section must be refused. The demo image is built with the PEP. `publish.yml` packs `IyaSec.IyaPep` the same way and packs this library with `-p:IyaPep=true`. The package carries `IyaSec.IyaPep.dll` in its own `lib` folder rather than depending on a package nuget.org does not serve.
 
 ## Before you start: set up iya-sts
 
@@ -227,7 +242,7 @@ The receiver tells the PEP how its stream is doing: `requested` when the deliver
 | Deny although the policy should permit | The policy reads a claim that has no catalogue row, so it never arrives (step 4). Or a permit carried an obligation type missing from `supportedObligations`. |
 | Policy changes take minutes to apply (`local`) | The stream doesn't carry the event: check `ssfAllowedEvents` (step 6) and the receiver log for a refused stream update. |
 | The configuration is refused for the assertion key | It is the GNAP client instance key. The PEP needs a key of its own. |
-| the image build cannot restore `IyaSec.IyaPep` | `/nupkg` was not packed from commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692`, or `nuget.config` does not name it. The test and build stages pack that commit. |
+| the image build cannot restore `IyaSec.IyaPep` | `/nupkg` was not packed from the commit `iya-pep.commit` names (`scripts/pack_iya_pep.sh`), or `nuget.config` does not name it. The test and build stages and `publish.yml` pack that commit. |
 
 ## Test that central and local agree
 
@@ -237,7 +252,7 @@ The receiver tells the PEP how its stream is doing: `requested` when the deliver
 
 ## The demo
 
-With a `pep` section, the demo protects `GET /orders/<id>` (a `read` on resource type `order`, permitted when `acr` is non-empty) and `GET /attribute-protected` (a `read` permitted when directory attribute `attr1` is `abc123`). Any other method on an order is a `write`, which the policy denies. 401 without a sign-in, 200 on a permit, and 403 on a deny and on unavailable. The signed-in home page shows the username (the `username` claim, then `preferred_username`, email, name, `uid`, and `sub` only after those), and the top bar links Attribute-protected and Order 42.
+With a `pep` section, the demo protects `GET /orders/<id>` (a `read` on resource type `order`, permitted when `acr` is non-empty) and `GET /attribute-protected` (a `read` on `attribute-protected:attr1`, permitted when directory attribute `attr1` is `abc123`). Any other method on an order is a `write`, which the policy denies. 401 without a sign-in, 200 on a permit, and 403 on a deny and on unavailable. The signed-in home page shows the username (the `username` claim, then `preferred_username`, email, name, `uid`, and `sub` only after those), and the top bar links Attribute-protected and Order 42.
 
 One command sets it up:
 
@@ -245,7 +260,7 @@ One command sets it up:
 ADMIN_API_CLIENT_SECRET=… python scripts/configure_iya_sts.py --config demo/gnap.json --pep central   # or --pep (local)
 ```
 
-It registers the client, then does steps 2 to 6: the service account `pep-gnap-demo` (`--pep-name`), a key in `demo/generated/pep-key.pem`, certified and bound to the demo's application, the catalogue row `subject.acr` → `urn:example:acr`, and the application's own policy (PolicyId `urn:example:gnapdemo-orders`), which it enforces. The realm root is untouched. It writes `pep` (`name`, `mode`, `assertionKey`) into the configuration. Run again to switch the mode: the account and the key are kept. The policy is written again while its enforced PolicyId is this script's own, and left alone otherwise. The test user gets `attr1=abc123`. Defining that custom attribute uses one token with `admin:read admin:security`.
+It registers the client, then does steps 2 to 6: the service account `pep-gnap-demo` (`--pep-name`), a key in `demo/generated/pep-key.pem`, certified and bound to the demo's application, the catalogue row `subject.acr` → `urn:example:acr`, and the application's own policy (PolicyId `urn:example:gnapdemo-orders`), which it enforces. The realm root is untouched. It writes `pep` (`name`, `mode`, `assertionKey`) into the configuration. Run again to switch the mode: the account and the key are kept. The policy is written again while its enforced PolicyId is this script's own, and left alone otherwise. The test user gets `attr1=abc123` with or without `--pep`, and `--dry-run` lists those two calls. Defining that custom attribute uses one token with `admin:read admin:security`. On an application that already exists, a single-valued attribute `/applications/add` refuses is sent to `/applications/set`.
 
 Under product-mode PKI trust (`gnap.mtlsTrust` `pki`, or `auto` when the server's mode is `product`) and `keyProof` `mtls`, the same script asks `POST /admin-api/applications/issue-tls-client-certificate` for an EC P-256 client certificate, decrypts the key into `privateKey` (mode 0600), writes the certificate and chain, and registers `gnapKey`. A certificate that is already not self-signed is kept. Development `auto` stays pinned, so a memory-mode iya-sts does not take that path.
 
@@ -259,6 +274,6 @@ The nightly workflow runs `python3 scripts/live_iya_sts.py` without `--pep`.
 
 ## See also
 
-- [`iya-pep-csharp`](https://github.com/rcbj/iya-pep-csharp) commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692`: the package this library references. Thumbprints are `SigningKey.PemThumbprint`; this library does not reimplement them.
+- [`iya-pep-csharp`](https://github.com/rcbj/iya-pep-csharp) at the commit in `iya-pep.commit`: the package this library references. Thumbprints are `SigningKey.PemThumbprint`; this library does not reimplement them.
 - iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html): the service's side of the binding, registration and the scoped pull.
 - iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.

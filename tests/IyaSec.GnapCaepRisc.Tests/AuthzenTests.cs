@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+// The embedded PEP's tests: built with -p:IyaPep=true (Directory.Build.props).
+#if IYA_PEP
+
 using System.Text.Json.Nodes;
 using IyaSec.IyaPep;
 using Microsoft.AspNetCore.Builder;
@@ -478,3 +481,4 @@ public class AuthzenTests
         }
     }
 }
+#endif
