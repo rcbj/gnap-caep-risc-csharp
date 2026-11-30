@@ -7,7 +7,7 @@
 # and nothing else under demo/generated (the client key and certificate stay out, and are mounted). A
 # build before the install script has run (CI, a fresh clone) has no chain file and still succeeds: the
 # same COPY simply finds none. Rebuild after running the install script against another iya-sts.
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
 # IyaSec.IyaPep is packed here from the commit iya-pep.commit names (scripts/pack_iya_pep.sh). The engine
@@ -24,7 +24,7 @@ RUN dotnet test --nologo -p:IyaPep=true \
  && dotnet test --nologo \
  && python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY iya-pep.commit scripts/pack_iya_pep.sh /pep/
 RUN sh /pep/pack_iya_pep.sh /pep/iya-pep.commit /nupkg
