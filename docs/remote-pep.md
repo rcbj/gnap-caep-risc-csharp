@@ -172,6 +172,7 @@ Add a `pep` section to `gnap.json`. The JSON members are camelCase. The PEP is o
 | `fallbackPollMs` | 300000 | `local` with one, in case an event is lost. |
 | `heartbeatIntervalMs` | 30000 | How often the PEP reports to iya-sts. |
 | `permitCacheMs` | 0 (off) | `central` only: reuse a permit for this long, at most 60000. The policy-change event clears it, and so does a failed evaluation or a failed heartbeat. |
+| `permitCacheMaxEntries` | 10000 | `central` only: the most permits the cache holds, from 1 to 1000000. Over the cap the least recently used is evicted; expired permits are dropped when read and swept. |
 | `supportedObligations` | `[]` | The obligation types your application discharges (see *Obligations*). |
 | `decisionRecords` | `true` | `local`: send each decision to iya-sts's audit log. |
 | `tlsCa` | the library's `tlsCa`, when that value contains a PEM | PEM trust anchors for iya-sts's TLS. |

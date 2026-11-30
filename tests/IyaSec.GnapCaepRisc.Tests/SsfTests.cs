@@ -154,6 +154,11 @@ public partial class SsfTests
 
         public void Stop() => app.StopAsync().GetAwaiter().GetResult();
 
+        public int AckedCount()
+        {
+            lock (gate) return Acked.Count;
+        }
+
         public string Deliver(string eventType, JsonObject subId, JsonObject extra, RSA key)
         {
             var jti = TestCrypto.B64Url(RandomNumberGenerator.GetBytes(16));

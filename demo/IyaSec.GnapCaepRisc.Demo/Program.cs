@@ -215,7 +215,7 @@ sealed class DemoApp
     // The local sessions a session-revoked that matched no tracked session is about: those of the
     // person (sub) or email the event's subject names. An event that names neither, or names someone
     // not signed in here, ends nothing.
-    internal static List<string> UnmatchedRevocation(SignalEvent signal, IEnumerable<(string Local, Person Person)> sessions)
+    static List<string> UnmatchedRevocation(SignalEvent signal, IEnumerable<(string Local, Person Person)> sessions)
     {
         var found = new List<string>();
         if (signal.Type != Events.SessionRevoked || (signal.Sessions?.Count ?? 0) > 0) return found;
@@ -322,8 +322,8 @@ sealed class DemoApp
         Watch(done.Grant, done.Grant.Subject);
     }
 
-    // internal for the tests, which sign a person in without an authorization server.
-    internal async Task Place(HttpContext ctx, Grant grant, string extra)
+    // Opens the local session for a finished grant.
+    async Task Place(HttpContext ctx, Grant grant, string extra)
     {
         var local = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
         lock (gate) sessions[local] = (grant.Subject, grant);

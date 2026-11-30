@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging;
 
 namespace IyaSec.Gnap.Tests;
 
+[Collection("AuthStub")]
 public class PepTests
 {
     const string SameKey = "pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own";
@@ -480,44 +481,27 @@ public class PepTests
             await Json(ctx, 404, "{\"error\":\"not_found\"}");
         });
         var directory = Directory.CreateTempSubdirectory("gnap-demo-attr-");
-        var before = Environment.GetEnvironmentVariable("GNAP_CONFIG");
         try
         {
-            var clientKey = TestCrypto.SelfSigned("app", null, null);
             var pepKey = TestCrypto.SelfSigned("pep", null, null);
             var key = Path.Combine(directory.FullName, "pep-key.pem");
             File.WriteAllText(key, pepKey.KeyPem);
-            var config = Path.Combine(directory.FullName, "gnap.json");
-            File.WriteAllText(config, new JsonObject
+            var config = DemoProcess.Config(null);
+            config["pep"] = new JsonObject
             {
-                ["grantEndpoint"] = "https://idp.example/gnap",
-                ["application"] = "app",
-                ["privateKey"] = clientKey.KeyPem,
-                ["keyProof"] = "httpsig",
-                ["pep"] = new JsonObject
-                {
-                    ["name"] = "pep-test", ["mode"] = "central", ["assertionKey"] = key,
-                    ["pdpUrl"] = stub.Base, ["signals"] = false
-                }
-            }.ToJsonString());
-            Environment.SetEnvironmentVariable("GNAP_CONFIG", config);
-            var demo = new DemoApp("", false, "3000");
-            var placing = new DefaultHttpContext();
-            placing.Response.Body = new MemoryStream();
-            await demo.Place(placing, new Grant { Subject = new Person { Sub = "alice", Uid = "alice", Claims = new JsonObject() } }, "");
-            var gsid = placing.Response.Headers.SetCookie.ToString().Split(';')[0];
-            var ctx = new DefaultHttpContext();
-            ctx.Response.Body = new MemoryStream();
-            ctx.Request.Headers.Cookie = gsid;
-            await demo.Guard(ctx, demo.AttributeProtected);
-            var html = System.Text.Encoding.UTF8.GetString(((MemoryStream)ctx.Response.Body).ToArray());
-            lock (gate) Assert.True(resources.SequenceEqual(new[] { "attribute-protected:attr1" }), "asked about [" + string.Join(", ", resources) + "]: " + html);
-            Assert.Equal(200, ctx.Response.StatusCode);
-            Assert.Equal("attr1", DemoApp.AttributeResourceId);
+                ["name"] = "pep-test", ["mode"] = "central", ["assertionKey"] = key,
+                ["pdpUrl"] = stub.Base, ["signals"] = false
+            };
+            ClientTests.ResetAuthServer();
+            using var demo = DemoProcess.Start(config);
+            var browser = new Browser();
+            await demo.SignIn(browser, "as:alice");
+            var page = await demo.Send("GET", "/attribute-protected", browser);
+            lock (gate) Assert.True(resources.SequenceEqual(new[] { "attribute-protected:attr1" }), "asked about [" + string.Join(", ", resources) + "]: " + page.Body);
+            Assert.Equal(200, page.Status);
         }
         finally
         {
-            Environment.SetEnvironmentVariable("GNAP_CONFIG", before);
             stub.Stop();
             try { directory.Delete(true); } catch { }
         }

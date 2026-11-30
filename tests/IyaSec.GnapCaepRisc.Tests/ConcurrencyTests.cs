@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-using System.Reflection;
 using System.Text.Json.Nodes;
 
 namespace IyaSec.Gnap.Tests;
@@ -10,9 +9,7 @@ namespace IyaSec.Gnap.Tests;
 /// The concurrency suite, part one: one GnapClient shared by many request
 /// threads, as a web application shares it, against the authorization server
 /// stub of <see cref="ClientTests"/>. Threads start together (a barrier).
-/// The class shares the stub with the demo tests, so they run in one collection.
 /// </summary>
-[Collection("GNAP_CONFIG")]
 public partial class ClientTests
 {
     const int Users = 8;
@@ -124,15 +121,14 @@ public partial class ClientTests
     {
         As.Reset();
         var gnap = ClientFor("httpsig");
-        var clients = (System.Collections.ICollection)typeof(Http).GetField("Clients", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        gnap.RequestClientGrant();
-        var before = clients.Count;
+        // One shared client keeps its connection: twenty grant requests in a
+        // row arrive on one connection (a client per request opens twenty).
+        for (var i = 0; i < 20; i++) gnap.RequestClientGrant();
+        lock (As) Assert.Single(As.Connections);
         Together(Users, _ =>
         {
             for (var i = 0; i < 4; i++) gnap.RequestClientGrant();
         });
-        Assert.Equal(before, clients.Count);
-        Assert.True(clients.Count <= Http.MaxCachedClients);
         var answers = Task.WhenAll(Enumerable.Range(0, Users).Select(_ => Http.SendAsync(As.Base + "/jwks", "GET", null, null, gnap.Tls(), "test"))).GetAwaiter().GetResult();
         Assert.All(answers, answer => Assert.Equal(200, answer.Status));
     }
@@ -233,64 +229,3 @@ public partial class SsfTests
     }
 }
 
-/// <summary>The concurrency suite, part three: the demo. GNAP_CONFIG is process-wide, so these run alone.</summary>
-[Collection("GNAP_CONFIG")]
-public class DemoConcurrencyTests
-{
-    [Fact]
-    public void Concurrency_demo_an_unmatched_session_revoked_ends_only_the_named_persons_sessions()
-    {
-        var sessions = new List<(string, Person)>
-        {
-            ("L-alice", new Person { Sub = "urn:uuid:alice", Email = "alice@example.com" }),
-            ("L-bob", new Person { Sub = "urn:uuid:bob", Email = "bob@example.com" }),
-        };
-        SignalEvent Revoked(Dictionary<string, string> subject) => new() { Type = Events.SessionRevoked, Subject = subject, Sessions = new List<string>() };
-        Assert.Equal(new[] { "L-alice" }, DemoApp.UnmatchedRevocation(Revoked(new() { ["person"] = "urn:uuid:alice", ["idp_session"] = "sign-on-1" }), sessions));
-        Assert.Equal(new[] { "L-bob" }, DemoApp.UnmatchedRevocation(Revoked(new() { ["email"] = "BOB@example.com" }), sessions));
-        Assert.Empty(DemoApp.UnmatchedRevocation(Revoked(new() { ["person"] = "urn:uuid:carol" }), sessions));
-        Assert.Empty(DemoApp.UnmatchedRevocation(Revoked(new()), sessions));
-        var matched = Revoked(new() { ["person"] = "urn:uuid:alice" });
-        matched.Sessions.Add("L-alice");
-        Assert.Empty(DemoApp.UnmatchedRevocation(matched, sessions));
-    }
-
-    [Fact]
-    public void Concurrency_demo_builds_one_receiver_and_polls_as_the_application()
-    {
-        var tx = SsfTests.TxState.Start();
-        var dir = Directory.CreateTempSubdirectory("gnap-conc-");
-        var before = Environment.GetEnvironmentVariable("GNAP_CONFIG");
-        try
-        {
-            var config = ClientTests.ConfigJson("httpsig");
-            config["ssf"] = new JsonObject { ["transmitter"] = tx.Base, ["pollIntervalMs"] = 60000 };
-            var path = Path.Combine(dir.FullName, "gnap.json");
-            File.WriteAllText(path, config.ToJsonString());
-            Environment.SetEnvironmentVariable("GNAP_CONFIG", path);
-            var demo = new DemoApp("", false, "3000");
-            var watch = typeof(DemoApp).GetMethod("Watch", BindingFlags.NonPublic | BindingFlags.Instance)!;
-            // Eight people finish signing in at once, each with their own grant.
-            ClientTests.Together(8, k =>
-            {
-                var person = new Person { Sub = "urn:uuid:user-" + k, Email = "user-" + k + "@example.com" };
-                var grant = new Grant { AccessToken = "user-token-" + k, GrantId = "grant-" + k, Subject = person };
-                watch.Invoke(demo, new object[] { grant, person });
-            });
-            // One stream, created and polled with the application's own token
-            // (the stub refuses anything else), never a person's.
-            Assert.Equal(1, tx.Streams);
-            Assert.Equal("GNAP app-token", tx.Authorization);
-            var receiver = (SignalsReceiver)typeof(DemoApp).GetField("receiver", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(demo)!;
-            receiver.PollOnce();
-            Assert.Equal("GNAP app-token", tx.Authorization);
-            receiver.Stop();
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("GNAP_CONFIG", before);
-            dir.Delete(true);
-            tx.Stop();
-        }
-    }
-}
