@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\IyaSec.GnapCaepRisc\IyaSec.GnapCaepRisc.csproj" />
+    <ProjectReference Include="..\..\demo\IyaSec.GnapCaepRisc.Demo\IyaSec.GnapCaepRisc.Demo.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -289,7 +289,8 @@ sealed class DemoApp
         Watch(done.Grant, done.Grant.Subject);
     }
 
-    async Task Place(HttpContext ctx, Grant grant, string extra)
+    // internal for the tests, which sign a person in without an authorization server.
+    internal async Task Place(HttpContext ctx, Grant grant, string extra)
     {
         var local = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
         lock (gate) sessions[local] = (grant.Subject, grant);
@@ -601,7 +602,16 @@ sealed class DemoApp
             return;
         }
         var who = Username(opened.Person) ?? opened.Person.Sub ?? "";
-        var decision = Client().DecideGrant(opened.Grant, EmbeddedPep.MakeAccess(action, resourceType, resourceId));
+        var current = TryClient();
+        if (current == null)
+        {
+            // No GNAP client to ask: a PEP failure, so 403, never a 500 (as the Rust demo's not_configured).
+            await Page(ctx, 403, "Forbidden",
+                "<h1>Not allowed</h1><p class=\"problem\">No decision could be asked for: the GNAP client is not configured.</p>",
+                null, true, who, true);
+            return;
+        }
+        var decision = current.DecideGrant(opened.Grant, EmbeddedPep.MakeAccess(action, resourceType, resourceId));
         var status = decision.HttpStatus;
         string text;
         string title;
