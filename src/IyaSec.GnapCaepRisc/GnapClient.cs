@@ -100,7 +100,23 @@ public sealed class GnapClient
 
     public GrantResult RequestGrant() => RequestGrant(null, null, null);
 
-    public GrantResult RequestGrant(List<JsonNode> access, string expectedSub, JsonNode user)
+    public GrantResult RequestGrant(List<JsonNode> access, string expectedSub, JsonNode user) =>
+        Request(access, expectedSub, user, true);
+
+    /// <summary>
+    /// A client-only grant (RFC 9635 section 1.6.2): the application acting as
+    /// itself, with no interaction and no subject. This is the credential a
+    /// Shared Signals receiver polls with, never a signed-in person's grant.
+    /// The authorization server must allow this client to skip interaction
+    /// (iya-sts: the application's <c>gnapSkipInteraction</c>).
+    /// </summary>
+    public Grant RequestClientGrant(List<JsonNode> access = null)
+    {
+        var result = Request(access, null, null, false);
+        return result.Grant ?? throw new GnapException("protocol", "the grant server asked for an interaction for a client-only grant");
+    }
+
+    GrantResult Request(List<JsonNode> access, string expectedSub, JsonNode user, bool forPerson)
     {
         Discover();
         var rights = access ?? Config.Access;
@@ -113,7 +129,7 @@ public sealed class GnapClient
             ["access_token"] = new JsonObject { ["access"] = new JsonArray(rights.Select(r => r?.DeepClone()).ToArray()) },
             ["client"] = ClientMember()
         };
-        if (!string.IsNullOrEmpty(Config.FinishUri))
+        if (forPerson && !string.IsNullOrEmpty(Config.FinishUri))
         {
             body["interact"] = new JsonObject
             {
@@ -123,7 +139,7 @@ public sealed class GnapClient
         }
         List<string> subs, asserts;
         lock (gate) { subs = new List<string>(subIds); asserts = new List<string>(assertions); }
-        if (subs.Count > 0 || asserts.Count > 0)
+        if (forPerson && (subs.Count > 0 || asserts.Count > 0))
         {
             var subject = new JsonObject();
             if (subs.Count > 0) subject["sub_id_formats"] = new JsonArray(subs.Select(s => (JsonNode)s).ToArray());
@@ -368,20 +384,22 @@ public sealed class GnapClient
                     pending.Remove(item.Id);
                     throw new GnapException("validation", "the approval took too long; start again", context: item.Context);
                 }
+                // Claimed here, under the same lock as the check above: of
+                // several finishes of one interaction presented at once, exactly
+                // one gets the grant in progress; the others see it used.
+                pending.Remove(item.Id);
+                used[digest] = 1;
+                while (used.Count > 1000) used.Remove(used.Keys.First());
                 return item;
             }
         }
         throw new GnapException("validation", useAllow ? "this finish is not a sign-in this browser started" : "the interaction hash matches no grant in progress");
     }
 
+    // The item was claimed by Match. Finish blocks the calling thread while the
+    // grant's continuation wait runs (at most MaxWaitSec), and for the HTTP call.
     Finished Finish(Pending item, string interactRef, string digest)
     {
-        lock (gate)
-        {
-            pending.Remove(item.Id);
-            used[digest] = 1;
-            while (used.Count > 1000) used.Remove(used.Keys.First());
-        }
         var due = item.ContinueNotBefore - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (due > 0)
         {

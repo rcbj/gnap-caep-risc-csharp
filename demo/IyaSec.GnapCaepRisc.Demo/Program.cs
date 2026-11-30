@@ -66,7 +66,12 @@ sealed class DemoApp
     string clientErr = "";
     readonly Dictionary<string, (Person Person, Grant Grant)> sessions = new();
     SignalsReceiver receiver;
-    Grant latest;
+    // The Shared Signals receiver authenticates as the application, with a
+    // client-only grant of its own: never with a signed-in person's grant.
+    Grant appGrant;
+    readonly object appGrantGate = new();
+    // One receiver is built, however many sign-ins finish at once.
+    readonly object watchGate = new();
     // For GET /live-status: the receiver's state, and the type and jti of each event it accepted. No tokens.
     string receiverState = "not started (no sign-in yet)";
     readonly List<(string Type, string Jti)> liveEvents = new();
@@ -177,30 +182,54 @@ sealed class DemoApp
         }
     }
 
-    // Records an accepted event for /live-status. A session-revoked event that ended no tracked session
-    // still ends this demo's one local session, if it has exactly one: the event can name the sign-on
-    // session by an id the grant did not carry.
+    // Records an accepted event for /live-status; every signed-in user sees the list. A session-revoked
+    // event that ended no tracked session (it can name the sign-on session by an id the grant did not
+    // carry) ends the local sessions of the PERSON or email it names, and nobody else's.
     void Remember(SignalEvent signal)
     {
-        string orphan = null;
+        var ended = new List<(Person Person, Grant Grant)>();
         SignalsReceiver current;
         lock (gate)
         {
             liveEvents.Add((signal.Type, signal.Jti));
             if (liveEvents.Count > 100) liveEvents.RemoveRange(0, liveEvents.Count - 100);
-            if (signal.Type == Events.SessionRevoked && !signal.Ended && sessions.Count == 1)
+            if (!signal.Ended)
             {
-                var only = sessions.First();
-                orphan = TrackedId(only.Value.Grant, only.Value.Person);
-                sessions.Remove(only.Key);
+                foreach (var local in UnmatchedRevocation(signal, sessions.Select(pair => (pair.Key, pair.Value.Person))))
+                {
+                    ended.Add(sessions[local]);
+                    sessions.Remove(local);
+                }
             }
             current = receiver;
         }
-        if (orphan != null)
+        foreach (var (person, grant) in ended)
         {
-            Console.WriteLine("ssf: session-revoked matched no tracked session; ending this demo's one local session");
-            if (current != null && orphan != "") current.Untrack(orphan);
+            var tracked = TrackedId(grant, person);
+            if (current != null && tracked != "") current.Untrack(tracked);
+            try { Client().Revoke(grant); }
+            catch (Exception err) { Console.WriteLine("revoke: " + err.Message); }
         }
+    }
+
+    // The local sessions a session-revoked that matched no tracked session is about: those of the
+    // person (sub) or email the event's subject names. An event that names neither, or names someone
+    // not signed in here, ends nothing.
+    internal static List<string> UnmatchedRevocation(SignalEvent signal, IEnumerable<(string Local, Person Person)> sessions)
+    {
+        var found = new List<string>();
+        if (signal.Type != Events.SessionRevoked || (signal.Sessions?.Count ?? 0) > 0) return found;
+        string person = null, email = null;
+        signal.Subject?.TryGetValue("person", out person);
+        signal.Subject?.TryGetValue("email", out email);
+        if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return found;
+        foreach (var (local, who) in sessions)
+        {
+            var samePerson = !string.IsNullOrEmpty(person) && who?.Sub == person;
+            var sameEmail = !string.IsNullOrEmpty(email) && string.Equals(who?.Email, email, StringComparison.OrdinalIgnoreCase);
+            if (samePerson || sameEmail) found.Add(local);
+        }
+        return found;
     }
 
     public async Task Static(HttpContext ctx, string name, string contentType)
@@ -300,7 +329,7 @@ sealed class DemoApp
         lock (gate) sessions[local] = (grant.Subject, grant);
         ctx.Response.Headers.Location = "/";
         ctx.Response.Headers.CacheControl = "no-store";
-        ctx.Response.Headers.Append("set-cookie", "gsid=" + Seal(new JsonObject { ["id"] = local }) + "; Path=/; HttpOnly; SameSite=Lax");
+        ctx.Response.Headers.Append("set-cookie", "gsid=" + Seal(new JsonObject { ["id"] = local }) + "; Path=/; HttpOnly; SameSite=Lax" + SecureAttribute());
         if (!string.IsNullOrEmpty(extra)) ctx.Response.Headers.Append("set-cookie", extra);
         ctx.Response.StatusCode = 303;
         await Task.CompletedTask;
@@ -400,14 +429,46 @@ sealed class DemoApp
         return ssf;
     }
 
+    // " ; Secure" when the demo is served over https (its finish URI says so).
+    string SecureAttribute()
+    {
+        var current = TryClient();
+        var finish = current?.Config.FinishUri ?? publicUrl;
+        return finish != null && finish.StartsWith("https:", StringComparison.Ordinal) ? "; Secure" : "";
+    }
+
+    // The application's own client-only grant for the Shared Signals calls: requested once, rotated or
+    // requested again when it nears expiry, one refresh at a time.
+    Grant AppGrant()
+    {
+        lock (appGrantGate)
+        {
+            var current = Client();
+            if (appGrant == null)
+            {
+                appGrant = current.RequestClientGrant(SsfRights());
+                return appGrant;
+            }
+            try { appGrant = current.EnsureFresh(appGrant); }
+            catch (GnapException) { appGrant = current.RequestClientGrant(SsfRights()); }
+            return appGrant;
+        }
+    }
+
+    // The rights the receiver's calls need: the stream and its subjects.
+    static List<JsonNode> SsfRights() => new() { "ssf.read", "ssf.manage" };
+
     void Watch(Grant grant, Person person)
     {
+        // Single flight: concurrent sign-ins build at most one receiver; the
+        // others wait and then track their person on it.
+        lock (watchGate) WatchHeld(grant, person);
+    }
+
+    void WatchHeld(Grant grant, Person person)
+    {
         SignalsReceiver running;
-        lock (gate)
-        {
-            latest = grant;
-            running = receiver;
-        }
+        lock (gate) running = receiver;
         if (running != null)
         {
             running.Track(Sessions.FromPerson(TrackedId(grant, person), person, grant.ExpiresAt));
@@ -435,11 +496,12 @@ sealed class DemoApp
                 PollIntervalMs = interval,
                 Headers = request =>
                 {
-                    Grant token;
-                    lock (gate) token = latest;
-                    if (token == null) return new Dictionary<string, string>();
-                    try { return Client().AuthorizationHeaders(token, request.Method, request.Url, request.Body); }
-                    catch { return new Dictionary<string, string>(); }
+                    try { return Client().AuthorizationHeaders(AppGrant(), request.Method, request.Url, request.Body); }
+                    catch (Exception err)
+                    {
+                        Console.WriteLine("ssf: the application's grant: " + err.Message);
+                        return new Dictionary<string, string>();
+                    }
                 }
             });
             opened.AddSubjects = current.Config.AddSubjects;

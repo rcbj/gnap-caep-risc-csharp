@@ -18,7 +18,7 @@ using Microsoft.Extensions.Logging;
 
 namespace IyaSec.Gnap.Tests;
 
-public class ClientTests
+public partial class ClientTests
 {
     static readonly RSA IdKey = RSA.Create(2048);
     static readonly JsonObject IdJwk = TestCrypto.RsaJwk(IdKey, "id1");
@@ -198,9 +198,11 @@ public class ClientTests
         Assert.Equal(2, Regex.Matches(new GnapClient(cfg).Tls().Cert, "BEGIN CERTIFICATE").Count);
     }
 
-    static GnapClient ClientFor(string proof)
+    static GnapClient ClientFor(string proof) => new(ConfigLoader.Resolve(ConfigJson(proof), "."));
+
+    internal static JsonObject ConfigJson(string proof)
     {
-        return new GnapClient(ConfigLoader.Resolve(new JsonObject
+        return new JsonObject
         {
             ["grantEndpoint"] = As.Base + "/gnap",
             ["idTokenIssuer"] = As.Base,
@@ -215,7 +217,7 @@ public class ClientTests
             ["finishUri"] = "http://127.0.0.1:3000/callback",
             ["finishMethod"] = "redirect",
             ["tlsCa"] = As.ServerCertPem
-        }, "."));
+        };
     }
 
     static (GrantResult Result, JsonObject Request) Started(GnapClient gnap)
@@ -256,6 +258,7 @@ public class ClientTests
         public string Sub = "user-1";
         public string IssSub;
         public List<Seen> Seen = new();
+        public int ClientGrants;
         readonly object gate = new();
         ECDsa publicKey;
         string kid;
@@ -392,6 +395,23 @@ public class ClientTests
             if (path == "/jwks")
             {
                 await Write(ctx, 200, new JsonObject { ["keys"] = new JsonArray(idJwk.DeepClone()) });
+                return;
+            }
+            if (path == "/gnap" && ctx.Request.Method == "POST" && JsonNode.Parse(raw)?["interact"] == null)
+            {
+                // A client-only grant (RFC 9635 1.6.2): no interaction, no subject.
+                int n;
+                lock (gate) n = ++ClientGrants;
+                await Write(ctx, 200, new JsonObject
+                {
+                    ["instance_id"] = "instance-1",
+                    ["access_token"] = new JsonObject
+                    {
+                        ["value"] = "app-token",
+                        ["access"] = new JsonArray("ssf.read", "ssf.manage"),
+                        ["expires_in"] = 3600,
+                    },
+                });
                 return;
             }
             if (path == "/gnap" && ctx.Request.Method == "POST")
