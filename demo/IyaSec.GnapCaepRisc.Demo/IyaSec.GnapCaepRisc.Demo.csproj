@@ -3,7 +3,6 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\..\src\IyaSec.GnapCaepRisc\IyaSec.GnapCaepRisc.csproj" />
-    <InternalsVisibleTo Include="IyaSec.GnapCaepRisc.Tests" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(IyaPep)' == 'true'">

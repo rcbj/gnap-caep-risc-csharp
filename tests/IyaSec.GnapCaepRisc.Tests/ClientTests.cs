@@ -18,6 +18,9 @@ using Microsoft.Extensions.Logging;
 
 namespace IyaSec.Gnap.Tests;
 
+// The authorization server stub is one per process: the classes that use it
+// (this one and PepTests) run one at a time.
+[Collection("AuthStub")]
 public partial class ClientTests
 {
     static readonly RSA IdKey = RSA.Create(2048);
@@ -200,6 +203,10 @@ public partial class ClientTests
 
     static GnapClient ClientFor(string proof) => new(ConfigLoader.Resolve(ConfigJson(proof), "."));
 
+    internal static string GrantEndpoint() => As.Base + "/gnap";
+
+    internal static void ResetAuthServer() => As.Reset();
+
     internal static JsonObject ConfigJson(string proof)
     {
         return new JsonObject
@@ -259,6 +266,7 @@ public partial class ClientTests
         public string IssSub;
         public List<Seen> Seen = new();
         public int ClientGrants;
+        public HashSet<string> Connections = new();
         readonly object gate = new();
         ECDsa publicKey;
         string kid;
@@ -302,6 +310,7 @@ public partial class ClientTests
             lock (gate)
             {
                 Seen = new List<Seen>();
+                Connections = new HashSet<string>();
                 Foreign = false;
                 Bearer = false;
                 TooFast = false;
@@ -335,7 +344,11 @@ public partial class ClientTests
                 Detached = ctx.Request.Headers["detached-jws"].ToString(),
                 Cert = fp
             };
-            lock (gate) Seen.Add(call);
+            lock (gate)
+            {
+                Seen.Add(call);
+                Connections.Add(ctx.Connection.Id);
+            }
             var problem = Verify(ctx, raw, Base + path);
             if (problem != null)
             {
@@ -420,7 +433,9 @@ public partial class ClientTests
                 await Write(ctx, 200, new JsonObject
                 {
                     ["instance_id"] = "instance-1",
-                    ["interact"] = new JsonObject { ["redirect"] = Base + "/interact/1", ["finish"] = "server-nonce" },
+                    // The redirect names the client's finish nonce, so a test
+                    // driving several browsers knows which interaction is whose.
+                    ["interact"] = new JsonObject { ["redirect"] = Base + "/interact/" + Uri.EscapeDataString(JsonNode.Parse(raw)?["interact"]?["finish"]?["nonce"]?.GetValue<string>() ?? "1"), ["finish"] = "server-nonce" },
                     ["continue"] = new JsonObject
                     {
                         ["uri"] = cont,
@@ -442,6 +457,10 @@ public partial class ClientTests
                     await Write(ctx, 200, new JsonObject { ["instance_id"] = "instance-1" });
                     return;
                 }
+                // An interact_ref of the form "as:<name>" signs in <name> (the
+                // demo tests sign in several people); otherwise Sub.
+                var interactRef = JsonNode.Parse(raw)?["interact_ref"]?.GetValue<string>() ?? "";
+                if (interactRef.StartsWith("as:", StringComparison.Ordinal)) sub = interactRef[3..];
                 var subjectSub = string.IsNullOrEmpty(issSub) ? sub : issSub;
                 var token = new JsonObject
                 {
