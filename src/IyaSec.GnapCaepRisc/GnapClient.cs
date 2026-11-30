@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System.Text.Json.Nodes;
+using IyaSec.IyaPep;
 
 namespace IyaSec.Gnap;
 
@@ -63,14 +64,19 @@ public sealed class GnapClient
     List<JsonObject> jwks;
     readonly Dictionary<string, Pending> pending = new();
     readonly Dictionary<string, byte> used = new();
+    readonly LinkedList<string> revoked = new();
+    const int RevokedRemembered = 10000;
 
     public Config Config { get; }
+
+    public Pep Pep => Config.Pep;
 
     public GnapClient(Config config)
     {
         Config = config;
         subIds = new List<string>(config.SubIdFormats);
         assertions = new List<string>(config.AssertionFormats);
+        EmbeddedPep.Start(config.Pep);
     }
 
     public static GnapClient FromFile(string path) => new(ConfigLoader.ReadFile(path));
@@ -201,6 +207,46 @@ public sealed class GnapClient
         if (grant.Continuation == null) throw new GnapException("protocol", "this grant has no continuation, so it cannot be revoked");
         CheckOrigin(grant.Continuation.Uri, "continue.uri");
         SignedJson("DELETE", grant.Continuation.Uri, null, grant.Continuation.AccessToken);
+        RememberRevoked(grant.Continuation.Uri);
+    }
+
+    public Decision Decide(Person person, Access access)
+    {
+        if (person == null) return Decision.Deny("the grant names no subject");
+        if (Pep == null) return Decision.Unavailable("no pep section is configured");
+        try { return Pep.Decide(EmbeddedPep.SubjectFor(person), access); }
+        catch (Exception err)
+        {
+            var why = (err.Message ?? "").Trim();
+            if (why == "") why = "the PEP could not decide";
+            return Decision.Unavailable(why);
+        }
+    }
+
+    public Decision DecideGrant(Grant grant, Access access)
+    {
+        if (grant == null || grant.Subject == null) return Decision.Deny("the grant names no subject");
+        if (grant.Continuation != null && IsRevoked(grant.Continuation.Uri))
+            return Decision.Deny("the grant was revoked");
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (grant.ExpiresAt != null && grant.ExpiresAt.Value <= now)
+            return Decision.Deny("the grant's access token has expired");
+        return Decide(grant.Subject, access);
+    }
+
+    public void RememberRevoked(string uri)
+    {
+        if (string.IsNullOrEmpty(uri)) return;
+        lock (gate)
+        {
+            if (revoked.Count >= RevokedRemembered) revoked.RemoveFirst();
+            revoked.AddLast(uri);
+        }
+    }
+
+    bool IsRevoked(string uri)
+    {
+        lock (gate) return revoked.Contains(uri);
     }
 
     public Grant EnsureFresh(Grant grant)

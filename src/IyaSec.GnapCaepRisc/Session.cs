@@ -59,6 +59,35 @@ sealed class MemoryIndex
         order.RemoveAll(id => id == localId);
     }
 
+    public TrackedSession Get(string localId)
+    {
+        if (string.IsNullOrEmpty(localId) || !sessions.TryGetValue(localId, out var value)) return null;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (value.ExpiresAt != null && value.ExpiresAt <= now)
+        {
+            Remove(localId);
+            return null;
+        }
+        return value;
+    }
+
+    public List<TrackedSession> Snapshot()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var outp = new List<TrackedSession>();
+        foreach (var id in order.ToList())
+        {
+            if (!sessions.TryGetValue(id, out var value)) continue;
+            if (value.ExpiresAt != null && value.ExpiresAt <= now)
+            {
+                Remove(id);
+                continue;
+            }
+            outp.Add(value);
+        }
+        return outp;
+    }
+
     public List<string> ByPerson(string person) => Find(session => session.Person == person);
 
     public List<string> ByEmail(string email)

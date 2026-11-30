@@ -29,4 +29,8 @@
     <ProjectReference Include="..\..\src\IyaSec.GnapCaepRisc\IyaSec.GnapCaepRisc.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="authzen_cases.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

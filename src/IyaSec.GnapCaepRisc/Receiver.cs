@@ -3,6 +3,7 @@
 
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using IyaSec.IyaPep;
 
 namespace IyaSec.Gnap;
 
@@ -62,7 +63,12 @@ public sealed class SignalsReceiver
     readonly ISignalsLog log;
     readonly Action<IReadOnlyList<string>, SignalEvent> onEnd;
     readonly MemoryIndex index = new();
+    readonly HashSet<string> added = new();
+    readonly HashSet<string> refused = new();
     readonly object mu = new();
+    IPepSignals pep;
+    EventStream? pepStream;
+    public bool AddSubjects { get; set; } = true;
     readonly object gate = new();
     JsonObject config;
     List<JsonObject> keys = new();
@@ -108,14 +114,41 @@ public sealed class SignalsReceiver
         this.onEnd = onEnd;
     }
 
+    public void UsePep(IPepSignals next)
+    {
+        if (next == null || !EmbeddedPep.WantsEvents(next))
+        {
+            pep = null;
+            return;
+        }
+        pep = next;
+        var ev = EmbeddedPep.PoliciesChangedEvent;
+        if (!events.Contains(ev)) events.Add(ev);
+        On(ev, signal =>
+        {
+            try { next.OnPolicyEvent(signal.Payload ?? new JsonObject()); }
+            catch (Exception err) { log.Error("ssf: the PEP refused a policy event: " + err.Message); }
+        });
+    }
+
     public void Track(TrackedSession session)
     {
+        TrackedSession replaced;
+        lock (mu) replaced = index.Get(session.LocalId);
         lock (mu) index.Add(session);
+        if (replaced != null) SubjectGone(replaced);
+        SubjectAdded(session);
     }
 
     public void Untrack(string localId)
     {
-        lock (mu) index.Remove(localId);
+        TrackedSession gone;
+        lock (mu)
+        {
+            gone = index.Get(localId);
+            index.Remove(localId);
+        }
+        if (gone != null) SubjectGone(gone);
     }
 
     public SignalsReceiver On(string eventType, Action<SignalEvent> handler)
@@ -137,9 +170,26 @@ public sealed class SignalsReceiver
         Discover();
         Jwks(true);
         EnsureStream();
+        if (pep != null)
+        {
+            var delivers = Carries(Stream, "events_delivered");
+            var requested = Carries(Stream, "events_requested");
+            var carried = delivers ?? requested ?? true;
+            pepStream = carried ? EventStream.Requested : EventStream.Excluded;
+            NotePep(pepStream.Value);
+        }
         var delivery = JsonUtil.Obj(Stream?["delivery"]);
         var endpoint = JsonUtil.Str(delivery?["endpoint_url"]);
         if (string.IsNullOrEmpty(endpoint)) throw new GnapException("ssf", "the stream has no poll endpoint_url");
+        if (AddSubjects && pep != null)
+        {
+            var application = pep.Application ?? "";
+            if (application != "")
+                AddSubject(new JsonObject { ["format"] = "opaque", ["id"] = application }, "the application its PEP hears about");
+        }
+        List<TrackedSession> existing;
+        lock (mu) existing = index.Snapshot();
+        foreach (var session in existing) SubjectAdded(session);
         var delivered = JsonUtil.Arr(Stream["events_delivered"]);
         log.Info("ssf: polling stream " + JsonUtil.Str(Stream["stream_id"]) + " at " + endpoint + ", delivering " + (delivered?.Count ?? 0) + " event type(s)");
         var started = new ManualResetEventSlim(false);
@@ -162,9 +212,9 @@ public sealed class SignalsReceiver
         {
             done = finished;
             running = false;
-            if (done == null) return;
         }
-        done.Wait();
+        if (done != null) done.Wait();
+        NotePep(EventStream.Down);
     }
 
     public bool PollOnce()
@@ -183,7 +233,12 @@ public sealed class SignalsReceiver
             return current.More;
         }
         try { mine.More = PollNow(); }
-        catch (Exception err) { mine.Err = err; }
+        catch (Exception err)
+        {
+            mine.Err = err;
+            NotePep(EventStream.Down);
+        }
+        if (mine.Err == null && pepStream != null) NotePep(pepStream.Value);
         lock (gate)
         {
             if (flight == mine) flight = null;
@@ -217,7 +272,7 @@ public sealed class SignalsReceiver
                     if (first) entered.Set();
                     return;
                 }
-                if (first)
+                if (first && pep == null)
                 {
                     first = false;
                     entered.Set();
@@ -232,6 +287,11 @@ public sealed class SignalsReceiver
                     log.Warn("ssf: poll failed: " + err.Message);
                     delay = interval * 4;
                     if (delay > 60000) delay = 60000;
+                }
+                if (first)
+                {
+                    first = false;
+                    entered.Set();
                 }
                 lock (mu) live = running;
                 if (!live) return;
@@ -326,7 +386,7 @@ public sealed class SignalsReceiver
                 var delivery = JsonUtil.Obj(stream["delivery"]);
                 if (JsonUtil.Str(delivery?["method"]) == PollMethod)
                 {
-                    Stream = stream;
+                    Stream = WithRequestedEvents(stream, endpoint);
                     return;
                 }
             }
@@ -470,7 +530,19 @@ public sealed class SignalsReceiver
                     signal.Ended = false;
                 }
                 if (signal.Ended)
-                    lock (mu) foreach (var localId in sessions) index.Remove(localId);
+                {
+                    var gone = new List<TrackedSession>();
+                    lock (mu)
+                    {
+                        foreach (var localId in sessions)
+                        {
+                            var one = index.Get(localId);
+                            if (one != null) gone.Add(one);
+                            index.Remove(localId);
+                        }
+                    }
+                    foreach (var one in gone) SubjectGone(one);
+                }
             }
             List<Action<SignalEvent>> called;
             lock (mu)
@@ -512,6 +584,171 @@ public sealed class SignalsReceiver
         if (JsonUtil.Arr(value) is JsonArray list) return list.Select(item => JsonUtil.Str(item) ?? item.ToJsonString()).ToList();
         if (JsonUtil.Str(value) is string text) return new List<string> { text };
         return new List<string> { value.ToJsonString() };
+    }
+
+    void NotePep(EventStream state)
+    {
+        if (pep == null) return;
+        try { pep.SetEventStream(state); }
+        catch (Exception err) { log.Warn("ssf: the PEP did not take the stream state: " + err.Message); }
+    }
+
+    bool? Carries(JsonObject stream, string name)
+    {
+        var listed = JsonUtil.Arr(stream?[name]);
+        if (listed == null) return null;
+        var ev = EmbeddedPep.PoliciesChangedEvent;
+        foreach (var item in listed)
+            if (JsonUtil.Str(item) == ev) return true;
+        return false;
+    }
+
+    JsonObject SubjectOfSession(TrackedSession session)
+    {
+        if (session == null) return null;
+        if (!string.IsNullOrWhiteSpace(session.Person))
+        {
+            var issuer = JsonUtil.Str(config?["issuer"]);
+            if (string.IsNullOrWhiteSpace(issuer)) return null;
+            return new JsonObject { ["format"] = "iss_sub", ["iss"] = issuer, ["sub"] = session.Person };
+        }
+        if (!string.IsNullOrWhiteSpace(session.Email))
+            return new JsonObject { ["format"] = "email", ["email"] = session.Email.ToLowerInvariant() };
+        return null;
+    }
+
+    bool SubjectEndpoint(string name, out string endpoint, out string streamId)
+    {
+        endpoint = JsonUtil.Str(config?[name]);
+        streamId = JsonUtil.Str(Stream?["stream_id"]);
+        return !string.IsNullOrEmpty(endpoint) && !string.IsNullOrEmpty(streamId);
+    }
+
+    void SubjectAdded(TrackedSession session)
+    {
+        if (!AddSubjects) return;
+        var subject = SubjectOfSession(session);
+        if (subject == null) return;
+        AddSubject(subject, "a signed-in person");
+    }
+
+    void AddSubject(JsonObject subject, string what)
+    {
+        string endpoint;
+        string streamId;
+        string key;
+        string fmt;
+        lock (mu)
+        {
+            if (!SubjectEndpoint("add_subject_endpoint", out endpoint, out streamId)) return;
+            key = JsonUtil.Dump(subject);
+            if (added.Contains(key) || refused.Contains(key)) return;
+            fmt = JsonUtil.Str(subject["format"]) ?? "";
+        }
+        int status;
+        string body;
+        try
+        {
+            (status, body) = Call("POST", endpoint, new JsonObject
+            {
+                ["stream_id"] = streamId,
+                ["subject"] = subject.DeepClone(),
+                ["verified"] = true
+            });
+        }
+        catch (Exception err)
+        {
+            log.Warn("ssf: Add Subject (" + fmt + ") for " + what + " on stream " + streamId + " failed: " + err.Message);
+            return;
+        }
+        if (status is 200 or 201 or 204)
+        {
+            lock (mu) added.Add(key);
+            return;
+        }
+        lock (mu) refused.Add(key);
+        log.Warn("ssf: Add Subject (" + fmt + ") for " + what + " on stream " + streamId + " answered " + status + ": " + Clip(body, 300));
+    }
+
+    void SubjectGone(TrackedSession session)
+    {
+        if (!AddSubjects) return;
+        var subject = SubjectOfSession(session);
+        if (subject == null) return;
+        var key = JsonUtil.Dump(subject);
+        string endpoint = null;
+        string streamId = null;
+        string fmt;
+        lock (mu)
+        {
+            if (!added.Contains(key)) return;
+            foreach (var other in index.Snapshot())
+            {
+                var theirs = SubjectOfSession(other);
+                if (theirs != null && JsonUtil.Dump(theirs) == key) return;
+            }
+            if (!added.Remove(key)) return;
+            fmt = JsonUtil.Str(subject["format"]) ?? "";
+            if (!SubjectEndpoint("remove_subject_endpoint", out endpoint, out streamId)) return;
+        }
+        int status;
+        string body;
+        try { (status, body) = Call("POST", endpoint, new JsonObject { ["stream_id"] = streamId, ["subject"] = subject.DeepClone() }); }
+        catch (Exception err)
+        {
+            log.Warn("ssf: Remove Subject (" + fmt + ") for a signed-out person on stream " + streamId + " failed: " + err.Message);
+            return;
+        }
+        if (status is 200 or 204) return;
+        log.Warn("ssf: Remove Subject (" + fmt + ") for a signed-out person on stream " + streamId + " answered " + status + ": " + Clip(body, 300));
+    }
+
+    JsonObject WithRequestedEvents(JsonObject stream, string endpoint)
+    {
+        var requested = StringList(stream?["events_requested"]) ?? StringList(stream?["events_delivered"]);
+        if (requested == null) return stream;
+        var missing = events.Where(item => !requested.Contains(item)).ToList();
+        if (missing.Count == 0) return stream;
+        var streamId = JsonUtil.Str(stream["stream_id"]) ?? "";
+        var merged = requested.Concat(missing).ToList();
+        int status;
+        string raw;
+        try
+        {
+            (status, raw) = Call("PATCH", endpoint, new JsonObject
+            {
+                ["stream_id"] = streamId,
+                ["events_requested"] = new JsonArray(merged.Select(item => (JsonNode)item).ToArray())
+            });
+        }
+        catch (Exception err)
+        {
+            log.Warn("ssf: adding " + string.Join(", ", missing) + " to stream " + streamId + " failed: " + err.Message);
+            return stream;
+        }
+        JsonObject body = null;
+        try { body = JsonUtil.Obj(JsonUtil.Parse(raw)); }
+        catch { body = null; }
+        if (status == 200 && body != null && JsonUtil.Str(body["stream_id"]) == streamId)
+        {
+            if (body["delivery"] == null && stream["delivery"] != null) body["delivery"] = stream["delivery"].DeepClone();
+            return body;
+        }
+        log.Warn("ssf: adding " + string.Join(", ", missing) + " to stream " + streamId + " answered " + status + ": " + Clip(raw, 300));
+        return stream;
+    }
+
+    static List<string> StringList(JsonNode node)
+    {
+        var list = JsonUtil.Arr(node);
+        if (list == null) return null;
+        var outp = new List<string>();
+        foreach (var item in list)
+        {
+            var text = JsonUtil.Str(item);
+            if (text != null) outp.Add(text);
+        }
+        return outp;
     }
 
     static string Clip(string value, int max) => string.IsNullOrEmpty(value) || value.Length <= max ? value ?? "" : value[..max];

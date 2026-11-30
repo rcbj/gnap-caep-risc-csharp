@@ -10,12 +10,22 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS test
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 ENV DOTNET_NOLOGO=1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+# IyaSec.IyaPep 0.1.0 is packed from this commit into /nupkg. The package project
+# sets IsPackable=false; -p:IsPackable=true still produces the nupkg. The engine
+# is not vendored into this tree. A fetch that fails is left failed.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
+ && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
+ && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -p:IsPackable=true -o /nupkg --nologo
 WORKDIR /src
 COPY . .
 RUN dotnet test --nologo && python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git clone https://github.com/rcbj/iya-pep-csharp.git /opt/iya-pep-csharp \
+ && git -C /opt/iya-pep-csharp checkout 79cee5a8908fdcc5e08d0fcedceb60b582f79692 \
+ && dotnet pack /opt/iya-pep-csharp/src/IyaSec.IyaPep/IyaSec.IyaPep.csproj -p:IsPackable=true -o /nupkg --nologo
 WORKDIR /src
 COPY . .
 RUN dotnet publish demo/IyaSec.GnapCaepRisc.Demo/IyaSec.GnapCaepRisc.Demo.csproj -c Release -o /out --nologo
@@ -27,6 +37,13 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY scripts scripts
+
+# The browser of scripts/live_iya_sts.py --ui. Only that run builds this stage.
+FROM mcr.microsoft.com/playwright/python:v1.49.0-noble AS ui-browser
+RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
+WORKDIR /ui
+COPY scripts/live_ui_browser.py live_ui_browser.py
+CMD ["python3", "/ui/live_ui_browser.py"]
 
 FROM tools
 COPY --from=build /out /app

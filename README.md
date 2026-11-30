@@ -12,7 +12,9 @@ docker build --target test .
 
 The `test` stage runs `dotnet test --nologo` in `mcr.microsoft.com/dotnet/sdk:10.0`, then the Python tests of the install script's trust-chain step (`scripts/test_trust_chain.py`) and of its password file (`scripts/test_password_file.py`: a generated test-user password is written to `demo/generated/<user>.password`, mode 0600, and only that path is printed). GitHub Actions uses that command. Do not run the .NET SDK on the host. The demo image does not run the suite.
 
-`python3 scripts/live_iya_sts.py` is the live half. It starts a fresh iya-sts from its `main` branch in memory mode when `IYA_STS_URL` is unset (`IYA_STS_IMAGE` names an iya-sts image to start instead of building one). In a copy of the repository it makes the client key and its self-signed certificate with openssl in the `tools` stage, runs the install script `scripts/configure_iya_sts.py` (standard-library Python on the host), which registers the demo and writes iya-sts's listener CA trust chain to the `tlsCa` file, then builds the demo image, which carries that chain, and runs it with only the key and certificate mounted. It signs in and requires a credential-change event and a session-revoked event on `GET /live-status`; the second ends the local session. `LIVE_STS_PORT` (default 18523) and `LIVE_DEMO_PORT` (default 18623) choose the ports. It never binds port 3000 or 8081, or 18481 to 18495, and it runs no .NET on the host. Use a fresh iya-sts for every run. The nightly workflow (`.github/workflows/nightly.yml`) runs the unit suite and this script at 07:30 UTC (`30 7 * * *`) and on demand.
+The `test` and demo `build` stages clone `https://github.com/rcbj/iya-pep-csharp.git`, check out commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692`, and pack `IyaSec.IyaPep` 0.1.0 into `/nupkg` (`-p:IsPackable=true`; the package project sets `IsPackable` false). `nuget.config` restores that package from `/nupkg` and everything else from nuget.org. A fetch that fails is left failed. The PEP tests do not skip. The engine is not vendored into this tree.
+
+`python3 scripts/live_iya_sts.py` is the live half. It starts a fresh iya-sts from its `main` branch in memory mode when `IYA_STS_URL` is unset (`IYA_STS_IMAGE` names an iya-sts image to start instead of building one). In a copy of the repository it makes the client key and its self-signed certificate with openssl in the `tools` stage, runs the install script `scripts/configure_iya_sts.py` (standard-library Python on the host), which registers the demo and writes iya-sts's listener CA trust chain to the `tlsCa` file, then builds the demo image, which carries that chain, and runs it with only the key and certificate mounted. The image command stays the demo's own. It signs in and requires a credential-change event and a session-revoked event on `GET /live-status`; the second ends the local session. `LIVE_STS_PORT` (default 18523) and `LIVE_DEMO_PORT` (default 18623) choose the ports. It never binds port 3000 or 8081, or 18481 to 18495, and it runs no .NET on the host. Use a fresh iya-sts for every run. `--pep` (or `LIVE_PEP=1`) also checks the embedded PEP in central mode and then local mode, including `/attribute-protected`. `--ui` (or `LIVE_UI=1`) drives that through headless Chromium. The nightly workflow (`.github/workflows/nightly.yml`) runs the unit suite and this script at 07:30 UTC (`30 7 * * *`), without `--pep`, and on demand.
 
 Package id: `IyaSec.GnapCaepRisc`. Namespace: `IyaSec.Gnap`. A pull request merged into `main` publishes the package to nuget.org after the test workflow succeeds on that commit. A direct push does not. The key comes from nuget.org Trusted Publishing (`NuGet/login` trades the workflow's GitHub OIDC token for a one-hour API key); the `NUGET_USER` repository secret is the nuget.org profile name that owns the policy for this repository and `publish.yml`. A release happens when the library's files changed since the last release's tag: `publish.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published.
 
@@ -36,6 +38,23 @@ var done = client.FinishRedirect(query, new[] { started.Pending.Id });
 
 `ssf.pollIntervalMs` is the poll interval in milliseconds. `SignalsReceiver.Stop` waits until the poll already in flight has finished.
 
+`ssf.addSubjects` omitted or `true` adds each signed-in person to the stream and removes them after their last sign-out. `false` turns that off. Any other value fails with `ssf.addSubjects must be true or false`. The flag stays on `Config` and is not stored inside the `ssf` object. A refusal is reported once and does not fail the sign-in. When a PEP wants policy events, the receiver also adds the application itself and never removes it.
+
+## Embedded PEP
+
+Ask iya-sts whether a signed-in person may act on a resource. **[docs/remote-pep.md](docs/remote-pep.md)** is the full guide. [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206). The engine is [`iya-pep-csharp`](https://github.com/rcbj/iya-pep-csharp) commit `79cee5a8908fdcc5e08d0fcedceb60b582f79692`, namespace `IyaSec.IyaPep`. Thumbprints are `SigningKey.PemThumbprint`.
+
+```json
+"pep": { "name": "pep-orders", "mode": "local", "assertionKey": "pep-key.pem" }
+```
+
+```csharp
+var decision = client.DecideGrant(grant, EmbeddedPep.MakeAccess("read", "order", orderId));
+var status = decision.HttpStatus; // 200 for a permit, 403 for anything else
+```
+
+The section is off unless present. A section that names no `mode` is `local`. `pdpUrl` defaults to the grant endpoint's realm, not `idTokenIssuer`. The PEP's key must be its own: the comparison is the client instance key, and a match fails with `pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own`. Every PEP failure is a 403. The catalogue row the install script writes is `subject.acr` → `urn:example:acr`.
+
 ## Demo
 
 ```bash
@@ -44,13 +63,18 @@ docker compose up --build
 
 `PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out.
 
-The shipped `demo/gnap.json` leaves `signals` on by omitting the key. Key material is `file:` or `env:` and is not in the tree. Register the application with:
+The shipped `demo/gnap.json` leaves `signals` on by omitting the key, and it has no `pep` section until `--pep` writes one. Key material is `file:` or `env:` and is not in the tree. Generate the client key first (openssl in the `tools` stage, which is what `scripts/live_iya_sts.py` does; the certificate subject is `CN=gnap-caep-risc-demo`). Then register the application. `--pep` is an option of that later step, not a step that has to run before the key exists:
 
 ```bash
-ADMIN_API_CLIENT_SECRET=… python scripts/configure_iya_sts.py --config demo/gnap.json
+ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/gnap.json
+ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/gnap.json --pep
 ```
 
-`--dry-run` prints the admin API calls and sends nothing. When the `gnap-demo` container is running, its `PORT` wins over the shell `PORT`.
+`--pep` is local when the mode is left out (`--pep central` asks iya-sts for every decision; `--pep-name` defaults to `pep-gnap-demo`). It creates the PEP service account, a P-256 key at `demo/generated/pep-key.pem` (mode 0600), the catalogue row `subject.acr`, and the application's own policy. `GET /attribute-protected` is 200 when `attr1` is `abc123`. `GET /orders/42` is 200 when `acr` is present. `POST /orders/42` is 403. Both pages are 401 signed out. The signed-in page shows the username, not `sub` alone. See [docs/remote-pep.md](docs/remote-pep.md).
+
+Under product-mode PKI trust (`gnap.mtlsTrust` `pki`, or `auto` when `GET /mode` reports `product`) and `keyProof` `mtls`, the install script still calls `issue-tls-client-certificate` and replaces the generated key with the realm-issued certificate. The certificate's subject is the one the realm wrote. A certificate that is already not self-signed is kept.
+
+`--dry-run` prints the admin API calls and sends nothing. When the `gnap-demo` container is running, its `PORT` wins over the shell `PORT`. The public URL default stays `http://localhost:3000`.
 
 ### The iya-sts TLS listener CA trust chain
 
