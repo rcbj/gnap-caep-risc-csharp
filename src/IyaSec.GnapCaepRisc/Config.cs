@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System.Text.Json.Nodes;
+using IyaSec.IyaPep;
 
 namespace IyaSec.Gnap;
 
@@ -41,6 +42,8 @@ public sealed class Config
     public double MaxWaitSec { get; init; }
     public double TransactionTtlSec { get; init; }
     public SsfConfig Ssf { get; init; }
+    public bool AddSubjects { get; init; } = true;
+    public Pep Pep { get; init; }
 }
 
 public static class ConfigLoader
@@ -104,6 +107,7 @@ public static class ConfigLoader
                 : "access must list at least one right");
         var tlsCa = raw["tlsCa"] == null ? "" : ReadTrust(JsonUtil.Str(raw["tlsCa"]), baseDir);
         SsfConfig ssf = null;
+        var addSubjects = true;
         if (!signalsOff)
         {
             var rawSsf = JsonUtil.Obj(raw["ssf"]);
@@ -113,10 +117,20 @@ public static class ConfigLoader
             {
                 if (!transmitter.StartsWith("https://") && !transmitter.StartsWith("http://"))
                     throw new GnapException("config", "ssf.transmitter must be an http(s) URL");
+                if (rawSsf != null && rawSsf.ContainsKey("addSubjects") && !IsBool(rawSsf["addSubjects"]))
+                    throw new GnapException("config", "ssf.addSubjects must be true or false");
+                if (rawSsf?["addSubjects"] is JsonValue added && added.TryGetValue<bool>(out var flagSubjects))
+                    addSubjects = flagSubjects;
                 var interval = 0;
                 if (rawSsf != null && JsonUtil.TryNumber(rawSsf["pollIntervalMs"], out var ms) && ms != 0) interval = (int)ms;
                 ssf = new SsfConfig { Transmitter = transmitter, PollIntervalMs = interval };
             }
+        }
+        Pep pep = null;
+        if (raw.ContainsKey("pep") && raw["pep"] != null)
+        {
+            var section = JsonUtil.Obj(raw["pep"]) ?? throw new GnapException("config", "pep must be an object");
+            pep = EmbeddedPep.Build(section, grantEndpoint, application, ssf != null, tlsCa, baseDir, key);
         }
         Display display = null;
         var displayIn = JsonUtil.Obj(raw["display"]);
@@ -145,7 +159,9 @@ public static class ConfigLoader
             ClockToleranceSec = NumberOr(raw, "clockToleranceSec", 30),
             MaxWaitSec = NumberOr(raw, "maxWaitSec", 30),
             TransactionTtlSec = NumberOr(raw, "transactionTtlSec", 600),
-            Ssf = ssf
+            Ssf = ssf,
+            AddSubjects = addSubjects,
+            Pep = pep
         };
     }
 

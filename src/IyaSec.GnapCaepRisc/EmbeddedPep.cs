@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+using System.Text.Json.Nodes;
+using IyaSec.IyaPep;
+
+namespace IyaSec.Gnap;
+
+/// <summary>What a receiver asks of a PEP. The package's Pep is sealed, so tests supply their own.</summary>
+public interface IPepSignals
+{
+    string Mode { get; }
+    long PermitCacheMs { get; }
+    string Application { get; }
+    void SetEventStream(EventStream state);
+    bool OnPolicyEvent(JsonNode payload);
+}
+
+/// <summary>
+/// Wires IyaSec.IyaPep into this GNAP client. The engine is not vendored.
+/// pdpUrl is the grant endpoint's realm, not idTokenIssuer. The PEP's key is
+/// compared with SigningKey.PemThumbprint, not a thumbprint of our own.
+/// </summary>
+public static class EmbeddedPep
+{
+    public const string PoliciesChangedEvent = "urn:iya:sts:secevent:event-type:pep-policies-changed";
+    public const string SameKey = "pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own";
+
+    public static string DefaultPdpUrl(string grantEndpoint)
+    {
+        if (string.IsNullOrEmpty(grantEndpoint) || !Uri.TryCreate(grantEndpoint, UriKind.Absolute, out var parts)) return "";
+        if (parts.Scheme != "https" && parts.Scheme != "http") return "";
+        if (string.IsNullOrEmpty(parts.Host)) return "";
+        var origin = parts.Scheme + "://" + parts.Authority;
+        var segments = parts.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length >= 2 && segments[0] == "realm" && segments[1] != "")
+            return origin + "/realm/" + segments[1];
+        return origin;
+    }
+
+    public static string SubjectId(Person person)
+    {
+        if (person == null) return "";
+        if (!string.IsNullOrEmpty(person.Uid)) return person.Uid;
+        var username = JsonUtil.Str(person.Claims?["username"]);
+        if (!string.IsNullOrEmpty(username)) return username;
+        if (!string.IsNullOrEmpty(person.PreferredUsername)) return person.PreferredUsername;
+        return person.Sub ?? "";
+    }
+
+    public static Subject SubjectFor(Person person)
+    {
+        var claims = person?.Claims;
+        var properties = claims == null ? JNode.Object() : JNode.Parse(JsonUtil.Dump(claims)) ?? JNode.Object();
+        return Subject.User(SubjectId(person), properties);
+    }
+
+    public static bool WantsEvents(IPepSignals pep)
+    {
+        if (pep == null) return false;
+        return string.Equals(pep.Mode, "local", StringComparison.OrdinalIgnoreCase) || pep.PermitCacheMs > 0;
+    }
+
+    public static bool WantsEvents(Pep pep) => pep != null && WantsEvents(Signals(pep));
+
+    public static IPepSignals Signals(Pep pep) => pep == null ? null : new PackageSignals(pep);
+
+    public static Access MakeAccess(string action, string resourceType, string resourceId, JsonNode actionProperties = null, JsonNode resourceProperties = null, JsonNode context = null)
+    {
+        var access = Access.Of(action, resourceType ?? "", resourceId ?? "");
+        if (actionProperties != null) access.ActionProperties = ToJNode(actionProperties);
+        if (resourceProperties != null) access.ResourceProperties = ToJNode(resourceProperties);
+        if (context != null) access.Context = ToJNode(context);
+        return access;
+    }
+
+    public static Dictionary<string, object> StatusView(Pep pep)
+    {
+        if (pep == null) return new Dictionary<string, object>();
+        var raw = pep.Status();
+        return new Dictionary<string, object>
+        {
+            ["mode"] = raw.Mode.AsString(),
+            ["registered"] = raw.Registered,
+            ["holdsPolicy"] = raw.HoldsPolicy,
+            ["policyCount"] = raw.PolicyCount,
+            ["eventsReceived"] = raw.EventsReceived,
+            ["syncToken"] = raw.SyncToken ?? "",
+            ["lastError"] = raw.LastError ?? ""
+        };
+    }
+
+    public static Pep Build(JsonObject section, string grantEndpoint, string application, bool signals, string tlsCa, string baseDir, ClientKey clientKey)
+    {
+        if (section == null) throw new GnapException("config", "pep must be an object");
+        var mapped = JsonUtil.Obj(section.DeepClone()) ?? throw new GnapException("config", "pep must be an object");
+        if (!mapped.ContainsKey("signals")) mapped["signals"] = signals;
+        if (!mapped.ContainsKey("tlsCa") && !string.IsNullOrEmpty(tlsCa) && tlsCa.Contains("-----BEGIN", StringComparison.Ordinal))
+            mapped["tlsCa"] = tlsCa;
+        var keyPath = JsonUtil.Str(mapped["assertionKey"]);
+        if (!string.IsNullOrEmpty(keyPath) && !Path.IsPathRooted(keyPath))
+        {
+            var root = string.IsNullOrEmpty(baseDir) ? Directory.GetCurrentDirectory() : baseDir;
+            mapped["assertionKey"] = Path.GetFullPath(Path.Combine(root, keyPath));
+        }
+        Pep pep;
+        try
+        {
+            var node = JNode.Parse(JsonUtil.Dump(mapped)) ?? throw new GnapException("config", "pep must be an object");
+            var config = PepConfig.FromJson(node, DefaultPdpUrl(grantEndpoint), application ?? "");
+            pep = Pep.Create(config);
+        }
+        catch (GnapException) { throw; }
+        catch (PepException err) { throw new GnapException("config", Detail(err), err); }
+        catch (Exception err) { throw new GnapException("config", string.IsNullOrWhiteSpace(err.Message) ? "the PEP rejected the configuration" : err.Message.Trim(), err); }
+        var clientThumb = clientKey == null ? null : SigningKey.PemThumbprint(clientKey.PrivatePem());
+        string pepThumb = null;
+        try { pepThumb = pep.KeyThumbprint(); }
+        catch (PepException) { pepThumb = null; }
+        if (!string.IsNullOrEmpty(clientThumb) && !string.IsNullOrEmpty(pepThumb) && clientThumb == pepThumb)
+            throw new GnapException("config", SameKey);
+        return pep;
+    }
+
+    public static void Start(Pep pep)
+    {
+        if (pep == null) return;
+        try { pep.Start(); }
+        catch (GnapException) { throw; }
+        catch (PepException err) { throw new GnapException("config", string.IsNullOrWhiteSpace(Detail(err)) ? "the PEP did not start" : Detail(err), err); }
+        catch (Exception err) { throw new GnapException("config", string.IsNullOrWhiteSpace(err.Message) ? "the PEP did not start" : err.Message.Trim(), err); }
+    }
+
+    static JNode ToJNode(JsonNode node) => node == null ? JNode.Object() : JNode.Parse(JsonUtil.Dump(node)) ?? JNode.Object();
+
+    static string Detail(PepException err) => string.IsNullOrWhiteSpace(err.Detail) ? (err.Message ?? "").Trim() : err.Detail.Trim();
+
+    sealed class PackageSignals : IPepSignals
+    {
+        readonly Pep pep;
+        public PackageSignals(Pep pep) { this.pep = pep; }
+        public string Mode => pep.Config().Mode.AsString();
+        public long PermitCacheMs => pep.Config().PermitCacheMs;
+        public string Application => pep.Config().Application ?? "";
+        public void SetEventStream(EventStream state) => pep.SetEventStream(state);
+        public bool OnPolicyEvent(JsonNode payload) => pep.OnPolicyEvent(payload == null ? JNode.Object() : JNode.Parse(JsonUtil.Dump(payload)) ?? JNode.Object());
+    }
+}

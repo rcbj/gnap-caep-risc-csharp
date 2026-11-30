@@ -31,6 +31,10 @@ app.MapGet("/login", ctx => demo.Guard(ctx, demo.Login));
 app.MapGet("/callback", ctx => demo.Guard(ctx, demo.Callback));
 app.MapPost("/logout", ctx => demo.Guard(ctx, demo.Logout));
 app.MapPost("/gnap/push", ctx => demo.Guard(ctx, demo.Push));
+app.MapGet("/attribute-protected", ctx => demo.Guard(ctx, c => demo.Protected(c, "read", "attribute-protected", "")));
+app.MapGet("/orders/{id}", (string id, HttpContext ctx) => demo.Guard(ctx, c => demo.Protected(c, "read", "order", id)));
+app.MapPost("/orders/{id}", (string id, HttpContext ctx) => demo.Guard(ctx, c => demo.Protected(c, "write", "order", id)));
+app.MapGet("/pep-status", ctx => demo.Guard(ctx, demo.PepStatus));
 app.MapFallback(ctx => demo.Guard(ctx, demo.NotFound));
 app.Run();
 
@@ -111,7 +115,7 @@ sealed class DemoApp
         if (opened.Person != null)
         {
             var person = opened.Person;
-            subject = new[] { person.PreferredUsername, person.Email, person.Name, person.Sub }.FirstOrDefault(value => !string.IsNullOrEmpty(value));
+            subject = Username(person);
         }
         var events = new JsonArray();
         string state;
@@ -127,6 +131,21 @@ sealed class DemoApp
             ["receiver"] = state,
             ["events"] = events
         };
+        var running = TryClient();
+        if (running?.Pep != null)
+        {
+            var view = EmbeddedPep.StatusView(running.Pep);
+            body["pep"] = new JsonObject
+            {
+                ["mode"] = view["mode"] as string ?? "",
+                ["registered"] = view["registered"] is bool registered && registered,
+                ["holdsPolicy"] = view["holdsPolicy"] is bool held && held,
+                ["policyCount"] = view["policyCount"] is int count ? count : view["policyCount"] is long wide ? (int)wide : 0,
+                ["eventsReceived"] = view["eventsReceived"] is long received ? received : view["eventsReceived"] is int narrow ? narrow : 0,
+                ["syncToken"] = view["syncToken"] as string ?? "",
+                ["lastError"] = view["lastError"] as string ?? ""
+            };
+        }
         ctx.Response.ContentType = "application/json";
         ctx.Response.Headers.CacheControl = "no-store";
         ctx.Response.StatusCode = 200;
@@ -194,10 +213,8 @@ sealed class DemoApp
         var opened = Session(ctx);
         if (opened.Person != null)
         {
-            var who = opened.Person.Sub;
-            if (!string.IsNullOrEmpty(opened.Person.Email)) who = opened.Person.Email;
-            else if (!string.IsNullOrEmpty(opened.Person.Name)) who = opened.Person.Name;
-            await Html(ctx, 200, "Signed in", "<h1>Signed in</h1><p>" + WebUtility.HtmlEncode(who) + "</p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>", null);
+            var who = Username(opened.Person) ?? opened.Person.Sub ?? "";
+            await Page(ctx, 200, "Signed in", "<h1>Signed in as " + WebUtility.HtmlEncode(who) + "</h1>", null, true, who, true);
             return;
         }
         var current = TryClient();
@@ -208,7 +225,7 @@ sealed class DemoApp
             if (string.IsNullOrEmpty(msg)) msg = "the key could not be read";
             body += "<p>The GNAP client is not configured yet: " + WebUtility.HtmlEncode(msg) + ". Generate the key at the privateKey path, then run scripts/configure_iya_sts.py.</p>";
         }
-        else body += "<p><a class=\"button\" href=\"/login\">Sign in with GNAP</a></p>";
+        else body += "<p><a class=\"button primary\" href=\"/login\">Sign in</a></p>";
         await Html(ctx, 200, "GNAP demo", body, null);
     }
 
@@ -298,7 +315,11 @@ sealed class DemoApp
                 sessions.Remove(id);
                 currentReceiver = receiver;
             }
-            if (found && currentReceiver != null && !string.IsNullOrEmpty(session.Grant.GrantId)) currentReceiver.Untrack(session.Grant.GrantId);
+            if (found && currentReceiver != null)
+            {
+                var tracked = TrackedId(session.Grant, session.Person);
+                if (tracked != "") currentReceiver.Untrack(tracked);
+            }
             if (found)
             {
                 try { Client().Revoke(session.Grant); }
@@ -416,6 +437,8 @@ sealed class DemoApp
                     catch { return new Dictionary<string, string>(); }
                 }
             });
+            opened.AddSubjects = current.Config.AddSubjects;
+            if (current.Pep != null) opened.UsePep(EmbeddedPep.Signals(current.Pep));
             opened.On("*", Remember);
             opened.Start();
         }
@@ -475,6 +498,133 @@ sealed class DemoApp
             return JsonNode.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(text))) as JsonObject;
         }
         catch { return null; }
+    }
+
+    // The username a page shows: the assertion's username, then preferred_username, never sub first.
+    static string Username(Person person)
+    {
+        if (person == null) return null;
+        if (person.Claims?["username"] is JsonValue named)
+        {
+            string text = null;
+            try { text = named.GetValue<string>(); }
+            catch { text = null; }
+            if (!string.IsNullOrEmpty(text)) return text;
+        }
+        if (!string.IsNullOrEmpty(person.PreferredUsername)) return person.PreferredUsername;
+        if (!string.IsNullOrEmpty(person.Email)) return person.Email;
+        if (!string.IsNullOrEmpty(person.Name)) return person.Name;
+        if (!string.IsNullOrEmpty(person.Uid)) return person.Uid;
+        if (!string.IsNullOrEmpty(person.Sub)) return person.Sub;
+        return null;
+    }
+
+    bool PepOn()
+    {
+        var current = TryClient();
+        return current != null && current.Pep != null;
+    }
+
+    // A signed-in page carries the top bar. An unsigned page is the same document with an empty header,
+    // which is what the sign-in-first refusal uses.
+    async Task Page(HttpContext ctx, int status, string title, string body, string cookie, bool signedIn, string who, bool noStore)
+    {
+        var nav = "";
+        var menu = "";
+        if (signedIn)
+        {
+            var links = "<a href=\"/\">Demo home</a>";
+            if (PepOn())
+            {
+                links += "<a href=\"/attribute-protected\">Attribute-protected</a>";
+                links += "<a href=\"/orders/42\">Order 42</a>";
+            }
+            nav = "<nav class=\"site-nav\">" + links + "</nav>";
+            var label = string.IsNullOrEmpty(who) ? "Account" : WebUtility.HtmlEncode(who);
+            menu = "<details class=\"acct-menu\"><summary>" + label + "</summary>"
+                + "<form action=\"/logout\" method=\"post\"><button type=\"submit\">Sign out</button></form>"
+                + "</details>";
+        }
+        var page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>"
+            + WebUtility.HtmlEncode(title) + "</title>\n<link rel=\"stylesheet\" href=\"/styles.css\">\n</head>\n<body>\n<header>"
+            + nav + menu + "</header>\n<main>\n" + body + "\n</main>\n</body>\n</html>\n";
+        if (!string.IsNullOrEmpty(cookie)) ctx.Response.Headers.Append("set-cookie", cookie);
+        if (noStore) ctx.Response.Headers.CacheControl = "no-store";
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        ctx.Response.StatusCode = status;
+        await ctx.Response.WriteAsync(page);
+    }
+
+    public async Task PepStatus(HttpContext ctx)
+    {
+        var opened = Session(ctx);
+        ctx.Response.ContentType = "application/json";
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (opened.Person == null)
+        {
+            ctx.Response.StatusCode = 401;
+            await ctx.Response.WriteAsync("{\"error\":\"sign in first\"}");
+            return;
+        }
+        var registered = false;
+        var mode = "";
+        var held = false;
+        var running = TryClient();
+        if (running?.Pep != null)
+        {
+            var view = EmbeddedPep.StatusView(running.Pep);
+            mode = view["mode"] as string ?? "";
+            registered = view["registered"] is bool flag && flag;
+            held = view["holdsPolicy"] is bool policy && policy;
+        }
+        var body = new JsonObject
+        {
+            ["registered"] = registered,
+            ["mode"] = mode,
+            ["policy"] = new JsonObject { ["held"] = held }
+        };
+        ctx.Response.StatusCode = 200;
+        await ctx.Response.WriteAsync(body.ToJsonString());
+    }
+
+    // GET /attribute-protected is a read permitted when attr1 is abc123. GET /orders/{id} is a read
+    // permitted when acr is present. POST /orders/{id} is a write, which the demo policy denies.
+    // 401 with nobody signed in is asked before the PEP. Only a permit is 200; every PEP failure is 403.
+    public async Task Protected(HttpContext ctx, string action, string resourceType, string resourceId)
+    {
+        var opened = Session(ctx);
+        if (opened.Person == null)
+        {
+            await Page(ctx, 401, "Sign in first",
+                "<h1>Sign in first</h1><p><a class=\"button primary\" href=\"/login\">Sign in</a></p>",
+                null, false, "", true);
+            return;
+        }
+        var who = Username(opened.Person) ?? opened.Person.Sub ?? "";
+        var decision = Client().DecideGrant(opened.Grant, EmbeddedPep.MakeAccess(action, resourceType, resourceId));
+        var status = decision.HttpStatus;
+        string text;
+        string title;
+        if (resourceType == "attribute-protected")
+        {
+            text = status == 200 ? "The PEP permitted it: your attr1 is abc123." : "The PEP denied it.";
+            title = "Attribute-protected";
+        }
+        else if (action == "write")
+        {
+            text = status != 200
+                ? "The PEP denied <code>write</code> on order " + WebUtility.HtmlEncode(resourceId ?? "")
+                : "The PEP permitted read.";
+            title = "Order " + (resourceId ?? "");
+        }
+        else
+        {
+            text = status == 200 ? "The PEP permitted read." : "The PEP denied it.";
+            title = "Order " + (resourceId ?? "");
+        }
+        var why = status == 200 ? "" : "<p>" + WebUtility.HtmlEncode(decision.Why ?? "") + "</p>";
+        var body = "<h1>" + WebUtility.HtmlEncode(title) + "</h1><p>" + text + "</p>" + why;
+        await Page(ctx, status, title, body, null, true, who, true);
     }
 
     async Task Html(HttpContext ctx, int status, string title, string body, string cookie)
