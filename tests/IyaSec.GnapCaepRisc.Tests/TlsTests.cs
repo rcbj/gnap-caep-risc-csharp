@@ -60,7 +60,7 @@ public class TlsTests
             {
                 ["grantEndpoint"] = stub.Url + "gnap",
                 ["idTokenIssuer"] = stub.Url.TrimEnd('/'),
-                ["application"] = "gnap-caep-risc-demo",
+                ["application"] = "gnap-caep-risc-csharp-demo",
                 ["keyProof"] = "httpsig",
                 ["privateKey"] = TestCrypto.SelfSigned("unused", null, null).KeyPem,
                 ["finishUri"] = "http://127.0.0.1:3000/callback",

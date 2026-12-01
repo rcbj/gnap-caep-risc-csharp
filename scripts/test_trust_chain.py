@@ -118,7 +118,7 @@ class TrustChainTests(unittest.TestCase):
         config = Path(demo.name) / "gnap.json"
         config.write_text(json.dumps({
             "grantEndpoint": origin + "/gnap",
-            "application": "gnap-caep-risc-demo",
+            "application": "gnap-caep-risc-csharp-demo",
             "finishUri": "http://localhost:3000/callback",
             "tlsCa": "generated/idp-ca.pem",
         }), encoding="utf-8")

@@ -150,7 +150,7 @@ public partial class ClientTests
         var digest2 = FinishHash(nextRequest["interact"]["finish"]["nonce"].GetValue<string>(), "ref-a");
         err = Assert.Throws<GnapException>(() => audience.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest2, ["interact_ref"] = "ref-a" }, new[] { nextResult.Pending.Id }));
         Assert.Contains("id_token is for", err.Message);
-        As.Aud = "gnap-caep-risc-demo";
+        As.Aud = "gnap-caep-risc-csharp-demo";
         As.IssSub = "other-user";
         As.Sub = "user-1";
         var (thirdResult, third) = Started(gnap);
@@ -163,7 +163,7 @@ public partial class ClientTests
     public void AcceptsTheApplicationIdentifierAsTheIdTokenAudience()
     {
         As.Reset();
-        As.Aud = "gnap-caep-risc-demo";
+        As.Aud = "gnap-caep-risc-csharp-demo";
         As.Sub = "user-2";
         var gnap = ClientFor("httpsig");
         var (result, request) = Started(gnap);
@@ -213,7 +213,7 @@ public partial class ClientTests
         {
             ["grantEndpoint"] = As.Base + "/gnap",
             ["idTokenIssuer"] = As.Base,
-            ["application"] = "gnap-caep-risc-demo",
+            ["application"] = "gnap-caep-risc-csharp-demo",
             ["display"] = new JsonObject { ["name"] = "GNAP CAEP RISC demo", ["uri"] = "http://127.0.0.1:3000/" },
             ["access"] = new JsonArray("ssf.read", "ssf.manage"),
             ["subIdFormats"] = new JsonArray("iss_sub", "account", "opaque"),
