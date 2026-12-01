@@ -78,7 +78,7 @@ docker compose up --build
 
 `PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out.
 
-The shipped `demo/gnap.json` leaves `signals` on by omitting the key, and it has no `pep` section until `--pep` writes one. Key material is `file:` or `env:` and is not in the tree. Generate the client key first (openssl in the `tools` stage, which is what `scripts/live_iya_sts.py` does; the certificate subject is `CN=gnap-caep-risc-demo`). Then register the application. `--pep` is an option of that later step, not a step that has to run before the key exists:
+The shipped `demo/gnap.json` leaves `signals` on by omitting the key, and it has no `pep` section until `--pep` writes one. Key material is `file:` or `env:` and is not in the tree. Generate the client key first (openssl in the `tools` stage, which is what `scripts/live_iya_sts.py` does; the certificate subject is `CN=gnap-caep-risc-csharp-demo`). Then register the application. `--pep` is an option of that later step, not a step that has to run before the key exists:
 
 ```bash
 ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/gnap.json

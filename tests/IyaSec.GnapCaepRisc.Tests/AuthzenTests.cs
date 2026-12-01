@@ -115,7 +115,7 @@ public class AuthzenTests
         return new GnapClient(GnapClient.Resolve(new JsonObject
         {
             ["grantEndpoint"] = realm.RealmUrl + "/gnap",
-            ["application"] = "gnap-caep-risc-demo",
+            ["application"] = "gnap-caep-risc-csharp-demo",
             ["privateKey"] = clientKey.KeyPem,
             ["keyProof"] = "httpsig",
             ["allowInsecure"] = true,
