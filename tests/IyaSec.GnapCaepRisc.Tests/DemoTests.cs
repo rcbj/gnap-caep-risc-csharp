@@ -53,6 +53,10 @@ public partial class ClientTests
         for (var k = 0; k < Users; k++)
         {
             Assert.Contains("person-" + k + "@", pages[k].Body);
+            Assert.Contains("role=\"tablist\"", pages[k].Body);
+            Assert.Contains(">Identity</a>", pages[k].Body);
+            Assert.Contains("CAEP &amp; RISC events", pages[k].Body);
+            Assert.Contains(">Policy enforcement</a>", pages[k].Body);
             for (var other = 0; other < Users; other++)
                 if (other != k) Assert.DoesNotContain("person-" + other + "@", pages[k].Body);
         }

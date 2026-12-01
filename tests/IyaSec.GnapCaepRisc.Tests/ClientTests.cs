@@ -30,11 +30,13 @@ public partial class ClientTests
     static string IdToken(string issuer, string aud, string sub)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        return TestCrypto.SignJws(new JsonObject { ["alg"] = "RS256", ["kid"] = "id1", ["typ"] = "JWT" }, new JsonObject
+        var payload = new JsonObject
         {
             ["iss"] = issuer, ["aud"] = aud, ["sub"] = sub, ["exp"] = now + 600, ["iat"] = now,
             ["email"] = sub + "@example.com", ["sid"] = "sess-1", ["name"] = "Ada"
-        }, IdKey);
+        };
+        foreach (var entry in As.ClaimSnapshot()) payload[entry.Key] = entry.Value?.DeepClone();
+        return TestCrypto.SignJws(new JsonObject { ["alg"] = "RS256", ["kid"] = "id1", ["typ"] = "JWT" }, payload, IdKey);
     }
 
     [Fact]
@@ -305,6 +307,13 @@ public partial class ClientTests
             return stub;
         }
 
+        public readonly JsonObject ClaimExtras = new();
+
+        public JsonObject ClaimSnapshot()
+        {
+            lock (gate) return ClaimExtras.DeepClone().AsObject();
+        }
+
         public void Reset()
         {
             lock (gate)
@@ -319,6 +328,7 @@ public partial class ClientTests
                 Aud = "instance-1";
                 Sub = "user-1";
                 IssSub = null;
+                ClaimExtras.Clear();
             }
         }
 

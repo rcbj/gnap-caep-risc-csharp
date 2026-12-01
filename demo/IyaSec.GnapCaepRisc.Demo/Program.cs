@@ -30,6 +30,7 @@ app.MapGet("/", ctx => demo.Guard(ctx, demo.Home));
 app.MapGet("/login", ctx => demo.Guard(ctx, demo.Login));
 app.MapGet("/callback", ctx => demo.Guard(ctx, demo.Callback));
 app.MapPost("/logout", ctx => demo.Guard(ctx, demo.Logout));
+app.MapPost("/signals/verify", ctx => demo.Guard(ctx, demo.VerifySignals));
 app.MapPost("/gnap/push", ctx => demo.Guard(ctx, demo.Push));
 app.MapGet("/attribute-protected", ctx => demo.Guard(ctx, demo.AttributeProtected));
 app.MapGet("/orders/{id}", (string id, HttpContext ctx) => demo.Guard(ctx, c => demo.Protected(c, "read", "order", id)));
@@ -247,7 +248,16 @@ sealed class DemoApp
         if (opened.Person != null)
         {
             var who = Username(opened.Person) ?? opened.Person.Sub ?? "";
-            await Page(ctx, 200, "Signed in", "<h1>Signed in as " + WebUtility.HtmlEncode(who) + "</h1>", null, true, who, true);
+            var tab = TabOf(ctx.Request.Query["tab"].ToString());
+            var panel = tab switch
+            {
+                "events" => EventsPanel(ctx.Request.Query["verify"].ToString()),
+                "pep" => PolicyPanel(),
+                _ => IdentityPanel(opened.Person, who),
+            };
+            var signed = "<h1>Signed in as " + WebUtility.HtmlEncode(who) + "</h1>" + SectionTabs(tab)
+                + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + panel + "</div>";
+            await Page(ctx, 200, "Signed in", signed, null, true, who, true);
             return;
         }
         var current = TryClient();
@@ -748,6 +758,164 @@ sealed class DemoApp
         var path = string.IsNullOrEmpty(next.AbsolutePath) ? "/" : next.AbsolutePath;
         var builder = new UriBuilder(baseUri.Scheme, baseUri.Host, baseUri.Port, path) { Query = next.Query.TrimStart('?'), Fragment = next.Fragment.TrimStart('#') };
         return builder.Uri.ToString();
+    }
+
+    static string TabOf(string asked) => asked is "events" or "pep" ? asked : "identity";
+
+    string SectionTabs(string active)
+    {
+        int count;
+        lock (gate) count = liveEvents.Count;
+        var shown = count == 0 ? "" : count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+            + TabLink("identity", "Identity", active)
+            + TabLink("events", events, active)
+            + TabLink("pep", "Policy enforcement", active)
+            + "</nav>";
+    }
+
+    static string TabLink(string id, string label, string active)
+    {
+        var selected = id == active ? "true" : "false";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+    }
+
+    static string IdentityPanel(Person person, string who)
+    {
+        var rows = "";
+        void Row(string label, string value)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            rows += "<tr><th>" + WebUtility.HtmlEncode(label) + "</th><td>" + WebUtility.HtmlEncode(value) + "</td></tr>";
+        }
+        Row("Subject", person.Sub);
+        Row("Issuer", person.Iss);
+        Row("Email", person.Email);
+        Row("Name", person.Name);
+        Row("Username", who);
+        if (rows.Length == 0) return "<p>Signed in.</p>";
+        return "<table class=\"facts\">" + rows + "</table>";
+    }
+
+    string EventsPanel(string verify)
+    {
+        List<(string Type, string Jti)> items;
+        string state;
+        lock (gate)
+        {
+            items = liveEvents.ToList();
+            state = receiverState;
+        }
+        var notice = verify switch
+        {
+            "sent" => "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>",
+            "refused" => "<p class=\"problem\">The transmitter refused the verification request.</p>",
+            _ => "",
+        };
+        var list = "";
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            var jti = string.IsNullOrEmpty(items[i].Jti) ? "" : "<p><small>jti " + WebUtility.HtmlEncode(items[i].Jti) + "</small></p>";
+            list += "<li class=\"log-item\"><p>" + WebUtility.HtmlEncode(items[i].Type) + "</p>" + jti + "</li>";
+        }
+        if (list.Length == 0) list = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+        return notice + "<p><small>Shared Signals: " + WebUtility.HtmlEncode(state) + "</small></p>"
+            + "<form id=\"verify-form\" method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>"
+            + "<ul class=\"log\" id=\"log\">" + list + "</ul>";
+    }
+
+    public async Task VerifySignals(HttpContext ctx)
+    {
+        if (Session(ctx).Person == null)
+        {
+            ctx.Response.Headers.Location = "/";
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.StatusCode = 303;
+            return;
+        }
+        SignalsReceiver current;
+        lock (gate) current = receiver;
+        var outcome = "refused";
+        if (current != null)
+        {
+            try
+            {
+                current.Verify("demo-" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+                outcome = "sent";
+            }
+            catch (Exception err)
+            {
+                Console.WriteLine("ssf: verification request refused: " + err.Message);
+            }
+        }
+        ctx.Response.Headers.Location = "/?tab=events&verify=" + outcome;
+        ctx.Response.Headers.CacheControl = "no-store";
+        ctx.Response.StatusCode = 303;
+        await Task.CompletedTask;
+    }
+
+    // Live-status fields, plus decisions, allowed, and refused when the PEP status has them.
+    string PolicyPanel()
+    {
+#if IYA_PEP
+        var running = TryClient();
+        if (running?.Pep == null)
+            return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        Dictionary<string, string> facts;
+        try
+        {
+            var view = EmbeddedPep.StatusView(running.Pep);
+            var status = running.Pep.Status();
+            facts = new Dictionary<string, string>();
+            foreach (var pair in view) facts[pair.Key] = Shown(pair.Value);
+            facts["decisions"] = status.Decisions.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            facts["allowed"] = status.Allowed.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            facts["refused"] = status.Refused.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch (Exception err)
+        {
+            Console.WriteLine("pep: status: " + err.Message);
+            return "<h2>Policy enforcement</h2><p class=\"problem\">The policy enforcement point did not report its status.</p>";
+        }
+        return "<h2>Policy enforcement</h2><table class=\"facts\">" + FactRows(facts) + "</table>";
+#else
+        return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+#endif
+    }
+
+    static readonly string[] PolicyOrder =
+    {
+        "name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount",
+        "eventsReceived", "syncToken", "lastError", "decisions", "allowed", "refused", "denied",
+    };
+
+    static string FactRows(IReadOnlyDictionary<string, string> status)
+    {
+        var rows = new StringBuilder();
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in PolicyOrder)
+        {
+            if (!status.TryGetValue(key, out var value)) continue;
+            used.Add(key);
+            rows.Append("<tr><th>").Append(WebUtility.HtmlEncode(key)).Append("</th><td>")
+                .Append(WebUtility.HtmlEncode(value)).Append("</td></tr>");
+        }
+        foreach (var pair in status)
+        {
+            if (used.Contains(pair.Key)) continue;
+            rows.Append("<tr><th>").Append(WebUtility.HtmlEncode(pair.Key)).Append("</th><td>")
+                .Append(WebUtility.HtmlEncode(pair.Value)).Append("</td></tr>");
+        }
+        return rows.ToString();
+    }
+
+    static string Shown(object value)
+    {
+        if (value == null) return "";
+        if (value is bool bit) return bit ? "true" : "false";
+        if (value is string text) return text;
+        return Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "";
     }
 
     static string OnPort(string raw, string port)
