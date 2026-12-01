@@ -129,9 +129,13 @@ public partial class ClientTests
     static void AssertHtmlCounts((int Status, string Body, string Location, string CacheControl) page, int decisions, int allowed, int refused)
     {
         Assert.Equal(200, page.Status);
-        Assert.Contains("<th>decisions</th><td>" + decisions + "</td>", page.Body);
-        Assert.Contains("<th>allowed</th><td>" + allowed + "</td>", page.Body);
-        Assert.Contains("<th>refused</th><td>" + refused + "</td>", page.Body);
+        Assert.Contains("<th>Decisions</th><td>" + decisions + "</td>", page.Body);
+        Assert.Contains("<th>Allowed</th><td>" + allowed + "</td>", page.Body);
+        Assert.Contains("<th>Denied</th><td>" + refused + "</td>", page.Body);
+        Assert.Contains("id=\"pep-decisions\"", page.Body);
+        Assert.Contains("id=\"pep-cached-policy\"", page.Body);
+        Assert.Contains("id=\"pep-the-pep\"", page.Body);
+        Assert.Contains("id=\"pep-control-plane\"", page.Body);
     }
 
     static async Task Ready(DemoProcess demo, Browser browser)

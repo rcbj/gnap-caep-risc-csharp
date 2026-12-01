@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -855,67 +856,131 @@ sealed class DemoApp
         await Task.CompletedTask;
     }
 
-    // Live-status fields, plus decisions, allowed, and refused when the PEP status has them.
+    // The public PEP status, as four panes. Denied is the refused counter.
     string PolicyPanel()
     {
 #if IYA_PEP
         var running = TryClient();
         if (running?.Pep == null)
             return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
-        Dictionary<string, string> facts;
         try
         {
-            var view = EmbeddedPep.StatusView(running.Pep);
-            var status = running.Pep.Status();
-            facts = new Dictionary<string, string>();
-            foreach (var pair in view) facts[pair.Key] = Shown(pair.Value);
-            facts["decisions"] = status.Decisions.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            facts["allowed"] = status.Allowed.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            facts["refused"] = status.Refused.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return "<h2>Policy enforcement</h2>" + PepPanes(EmbeddedPep.StatusView(running.Pep));
         }
         catch (Exception err)
         {
             Console.WriteLine("pep: status: " + err.Message);
             return "<h2>Policy enforcement</h2><p class=\"problem\">The policy enforcement point did not report its status.</p>";
         }
-        return "<h2>Policy enforcement</h2><table class=\"facts\">" + FactRows(facts) + "</table>";
 #else
         return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
 #endif
     }
 
-    static readonly string[] PolicyOrder =
+    static string PepPanes(IReadOnlyDictionary<string, object> status)
     {
-        "name", "mode", "application", "registered", "running", "holdsPolicy", "policyCount",
-        "eventsReceived", "syncToken", "lastError", "decisions", "allowed", "refused", "denied",
-    };
-
-    static string FactRows(IReadOnlyDictionary<string, string> status)
-    {
-        var rows = new StringBuilder();
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var key in PolicyOrder)
-        {
-            if (!status.TryGetValue(key, out var value)) continue;
-            used.Add(key);
-            rows.Append("<tr><th>").Append(WebUtility.HtmlEncode(key)).Append("</th><td>")
-                .Append(WebUtility.HtmlEncode(value)).Append("</td></tr>");
-        }
-        foreach (var pair in status)
-        {
-            if (used.Contains(pair.Key)) continue;
-            rows.Append("<tr><th>").Append(WebUtility.HtmlEncode(pair.Key)).Append("</th><td>")
-                .Append(WebUtility.HtmlEncode(pair.Value)).Append("</td></tr>");
-        }
-        return rows.ToString();
+        var local = PepField(status, "mode") as string == "local";
+        var decisions = new StringBuilder();
+        decisions.Append(PepFact("Decisions", PepText(PepField(status, "decisions"))));
+        decisions.Append(PepFact("Allowed", PepText(PepField(status, "allowed"))));
+        decisions.Append(PepFact("Denied", PepText(PepField(status, "refused"))));
+        decisions.Append(PepFact("Unavailable (no decision; refused)", PepText(PepField(status, "unavailable"))));
+        decisions.Append(PepFact("Stopped by an obligation", PepText(PepField(status, "undischargeable"))));
+        decisions.Append(PepFact("Mean time per decision", PepMicros(PepField(status, "meanDecisionMicros"))));
+        decisions.Append(PepFact("Slowest decision", PepMicros(PepField(status, "maxDecisionMicros"))));
+        if (!local)
+            decisions.Append(PepFact("Permit cache", PepText(PepField(status, "permitCacheEntries")) + " held, " + PepText(PepField(status, "permitCacheHits")) + " answered from it"));
+        var policy = new StringBuilder();
+        policy.Append(PepFact("Policies held", local ? PepText(PepField(status, "policyCount")) : "\u2014 (central mode: iya-sts decides)"));
+        policy.Append(PepFact("Last policy update", PepAgo(PepField(status, "sincePolicyUpdateMs"))));
+        policy.Append(PepFact("Last pull (changed or not)", PepAgo(PepField(status, "sinceLastPullMs"))));
+        policy.Append(PepFact("Next scheduled pull", PepAhead(PepField(status, "untilNextPullMs"))));
+        policy.Append(PepFact("Pulls", PepText(PepField(status, "pulls")) + " (" + PepText(PepField(status, "pullsChanged")) + " brought changes, " + PepText(PepField(status, "pullFailures")) + " failed)"));
+        policy.Append(PepFact("Policy-change events", PepText(PepField(status, "eventsReceived")) + " acted on, " + PepText(PepField(status, "eventsIgnored")) + " for another PEP; last " + PepAgo(PepField(status, "sinceLastEventMs"))));
+        policy.Append(PepFact("Catalogue claims sent", PepText(PepField(status, "catalogueSubjectProperties"))));
+        if (local) policy.Append(PepFact("Policy set version", PepText(PepField(status, "syncToken"))));
+        policy.Append(PepFact("Catalogue version", PepText(PepField(status, "catalogueToken"))));
+        var up = PepAhead(PepField(status, "uptimeMs"));
+        if (up.StartsWith("in ", StringComparison.Ordinal)) up = up[3..];
+        var who = new StringBuilder();
+        who.Append(PepFact("Name", PepText(PepField(status, "name"))));
+        who.Append(PepFact("Mode", PepText(PepField(status, "mode"))));
+        who.Append(PepFact("Application", PepText(PepField(status, "application"))));
+        who.Append(PepFact("iya-sts", PepText(PepField(status, "pdpUrl"))));
+        who.Append(PepFact("Registered", PepText(PepField(status, "registered"))));
+        who.Append(PepFact("Running", PepText(PepField(status, "running")) + " (up " + up + ")"));
+        who.Append(PepFact("Policy-change events on the stream", PepText(PepField(status, "eventStream"))));
+        who.Append(PepFact("Protocol version", PepText(PepField(status, "protocolVersion"))));
+        who.Append(PepFact("Key thumbprint", PepText(PepField(status, "keyThumbprint"))));
+        var control = new StringBuilder();
+        control.Append(PepFact("Heartbeats", PepText(PepField(status, "heartbeats")) + " (" + PepText(PepField(status, "heartbeatFailures")) + " failed)"));
+        control.Append(PepFact("Last heartbeat", PepAgo(PepField(status, "sinceLastHeartbeatMs"))));
+        control.Append(PepFact("Next heartbeat", PepAhead(PepField(status, "untilNextHeartbeatMs"))));
+        control.Append(PepFact("Registrations", PepText(PepField(status, "registrations"))));
+        control.Append(PepFact("Decision records", PepText(PepField(status, "recordsQueued")) + " queued, " + PepText(PepField(status, "recordsShipped")) + " sent, " + PepText(PepField(status, "recordsDropped")) + " dropped"));
+        var html = new StringBuilder();
+        if (PepField(status, "lastError") is string problem && problem.Length > 0)
+            html.Append("<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">").Append(WebUtility.HtmlEncode(problem)).Append("</p></details>");
+        html.Append(PepPane("pep-decisions", "Decisions", decisions.ToString()));
+        html.Append(PepPane("pep-cached-policy", "Cached policy", policy.ToString()));
+        html.Append(PepPane("pep-the-pep", "The PEP", who.ToString()));
+        html.Append(PepPane("pep-control-plane", "Control plane", control.ToString()));
+        return html.ToString();
     }
 
-    static string Shown(object value)
+    static string PepPane(string id, string title, string rows) =>
+        "<details class=\"card pane\" id=\"" + id + "\" open><summary><h2>" + WebUtility.HtmlEncode(title) + "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+
+    static string PepFact(string label, string value) =>
+        "<tr><th>" + WebUtility.HtmlEncode(label) + "</th><td>" + WebUtility.HtmlEncode(value) + "</td></tr>";
+
+    static object PepField(IReadOnlyDictionary<string, object> status, string key)
     {
-        if (value == null) return "";
-        if (value is bool bit) return bit ? "true" : "false";
-        if (value is string text) return text;
-        return Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        object value;
+        return status.TryGetValue(key, out value) ? value : null;
+    }
+
+    static string PepText(object value)
+    {
+        if (value == null) return "\u2014";
+        if (value is string text) return text.Length == 0 ? "\u2014" : text;
+        if (value is bool bit) return bit ? "yes" : "no";
+        return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "\u2014";
+    }
+
+    static string PepAgo(object value) => PepWhen(value, true);
+
+    static string PepAhead(object value) => PepWhen(value, false);
+
+    static string PepWhen(object value, bool ago)
+    {
+        var ms = PepWhole(value);
+        if (ms == null) return "\u2014";
+        var seconds = ms.Value < 0 ? 0 : ms.Value / 1000;
+        if (seconds == 0) return ago ? "just now" : "now";
+        string text;
+        if (seconds < 120) text = seconds.ToString(CultureInfo.InvariantCulture) + " s";
+        else if (seconds < 7200) text = (seconds / 60).ToString(CultureInfo.InvariantCulture) + " min " + (seconds % 60).ToString(CultureInfo.InvariantCulture) + " s";
+        else text = (seconds / 3600).ToString(CultureInfo.InvariantCulture) + " h " + ((seconds % 3600) / 60).ToString(CultureInfo.InvariantCulture) + " min";
+        return ago ? text + " ago" : "in " + text;
+    }
+
+    static string PepMicros(object value)
+    {
+        var n = PepWhole(value);
+        if (n == null || n < 0) return "\u2014";
+        if (n >= 1000) return (n.Value / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " ms";
+        return n.Value.ToString(CultureInfo.InvariantCulture) + " \u00B5s";
+    }
+
+    static long? PepWhole(object value)
+    {
+        if (value == null || value is string || value is bool) return null;
+        if (value is int n) return n;
+        if (value is long wide) return wide;
+        if (value is uint uns) return uns;
+        try { return Convert.ToInt64(value, CultureInfo.InvariantCulture); }
+        catch (Exception) { return null; }
     }
 
     static string OnPort(string raw, string port)
