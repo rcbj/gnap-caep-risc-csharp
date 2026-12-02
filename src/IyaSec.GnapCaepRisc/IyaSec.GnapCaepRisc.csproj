@@ -23,4 +23,15 @@
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
+  <!--
+    Only with -p:IyaPep=true (Directory.Build.props). PrivateAssets: the package
+    this library packs carries IyaSec.IyaPep.dll in its own lib folder rather
+    than depending on a package nuget.org does not serve, so a release built
+    with the PEP restores anywhere.
+  -->
+  <ItemGroup Condition="'$(IyaPep)' == 'true'">
+    <PackageReference Include="IyaSec.IyaPep" Version="$(IyaPepVersion)" PrivateAssets="all" GeneratePathProperty="true" />
+    <None Include="$(PkgIyaSec_IyaPep)/lib/net8.0/IyaSec.IyaPep.dll" Pack="true" PackagePath="lib/$(TargetFramework)" Visible="false" Condition="'$(PkgIyaSec_IyaPep)' != ''" />
+  </ItemGroup>
+
 </Project>

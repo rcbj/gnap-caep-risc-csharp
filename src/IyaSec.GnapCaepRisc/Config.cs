@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 using System.Text.Json.Nodes;
+#if IYA_PEP
+using IyaSec.IyaPep;
+#endif
 
 namespace IyaSec.Gnap;
 
@@ -41,10 +44,27 @@ public sealed class Config
     public double MaxWaitSec { get; init; }
     public double TransactionTtlSec { get; init; }
     public SsfConfig Ssf { get; init; }
+    public bool AddSubjects { get; init; } = true;
+#if IYA_PEP
+    public Pep Pep { get; init; }
+#endif
 }
 
 public static class ConfigLoader
 {
+    /// <summary>
+    /// The refusal of a <c>pep</c> section by a build without the embedded PEP
+    /// (the Rust crate's <c>pep</c> feature is <c>-p:IyaPep=true</c> here).
+    /// </summary>
+    public const string PepNotBuilt = "pep is configured, and this build has no embedded PEP (build IyaSec.GnapCaepRisc with -p:IyaPep=true; see docs/remote-pep.md)";
+
+    /// <summary>Whether this build carries the embedded PEP (<c>-p:IyaPep=true</c>).</summary>
+#if IYA_PEP
+    public const bool PepBuilt = true;
+#else
+    public const bool PepBuilt = false;
+#endif
+
     public static Config Resolve(JsonObject raw, string baseDir)
     {
         if (raw == null) throw new GnapException("config", "the configuration must be a JSON object");
@@ -104,6 +124,7 @@ public static class ConfigLoader
                 : "access must list at least one right");
         var tlsCa = raw["tlsCa"] == null ? "" : ReadTrust(JsonUtil.Str(raw["tlsCa"]), baseDir);
         SsfConfig ssf = null;
+        var addSubjects = true;
         if (!signalsOff)
         {
             var rawSsf = JsonUtil.Obj(raw["ssf"]);
@@ -113,11 +134,28 @@ public static class ConfigLoader
             {
                 if (!transmitter.StartsWith("https://") && !transmitter.StartsWith("http://"))
                     throw new GnapException("config", "ssf.transmitter must be an http(s) URL");
+                if (rawSsf != null && rawSsf.ContainsKey("addSubjects") && !IsBool(rawSsf["addSubjects"]))
+                    throw new GnapException("config", "ssf.addSubjects must be true or false");
+                if (rawSsf?["addSubjects"] is JsonValue added && added.TryGetValue<bool>(out var flagSubjects))
+                    addSubjects = flagSubjects;
                 var interval = 0;
                 if (rawSsf != null && JsonUtil.TryNumber(rawSsf["pollIntervalMs"], out var ms) && ms != 0) interval = (int)ms;
                 ssf = new SsfConfig { Transmitter = transmitter, PollIntervalMs = interval };
             }
         }
+#if IYA_PEP
+        Pep pep = null;
+        if (raw.ContainsKey("pep") && raw["pep"] != null)
+        {
+            var section = JsonUtil.Obj(raw["pep"]) ?? throw new GnapException("config", "pep must be an object");
+            pep = EmbeddedPep.Build(section, grantEndpoint, application, ssf != null, tlsCa, baseDir, key);
+        }
+#else
+        // Refused rather than ignored, as the Rust crate without its `pep`
+        // feature: an application that asked for a PEP never runs without one.
+        if (raw.ContainsKey("pep") && raw["pep"] != null)
+            throw new GnapException("config", PepNotBuilt);
+#endif
         Display display = null;
         var displayIn = JsonUtil.Obj(raw["display"]);
         if (displayIn != null && (JsonUtil.Str(displayIn["name"]) != null || JsonUtil.Str(displayIn["uri"]) != null))
@@ -145,7 +183,11 @@ public static class ConfigLoader
             ClockToleranceSec = NumberOr(raw, "clockToleranceSec", 30),
             MaxWaitSec = NumberOr(raw, "maxWaitSec", 30),
             TransactionTtlSec = NumberOr(raw, "transactionTtlSec", 600),
-            Ssf = ssf
+            Ssf = ssf,
+            AddSubjects = addSubjects,
+#if IYA_PEP
+            Pep = pep
+#endif
         };
     }
 

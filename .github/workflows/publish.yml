@@ -72,8 +72,13 @@ jobs:
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          python3 .github/scripts/release_decision.py decide nuget IyaSec.GnapCaepRisc "$SHA" src/IyaSec.GnapCaepRisc
+          python3 .github/scripts/release_decision.py decide nuget IyaSec.GnapCaepRisc "$SHA" src/IyaSec.GnapCaepRisc Directory.Build.props iya-pep.commit
 
+      # The release carries the embedded PEP. IyaSec.IyaPep is packed first, from
+      # the commit iya-pep.commit names, into /nupkg (the only source nuget.config
+      # lets it come from), exactly as the Dockerfile does; no feed serves it.
+      # The library's package carries IyaSec.IyaPep.dll itself rather than
+      # depending on it (src/IyaSec.GnapCaepRisc/IyaSec.GnapCaepRisc.csproj).
       - name: Pack the library
         id: pack
         if: steps.decide.outputs.release == 'true'
@@ -85,12 +90,17 @@ jobs:
           docker run --rm \
             -v "$PWD":/src \
             -w /src \
+            -e PROJECT \
+            -e VERSION \
             -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
             -e DOTNET_NOLOGO=1 \
             mcr.microsoft.com/dotnet/sdk:10.0 \
-            dotnet pack "$PROJECT" -c Release -o /src/artifacts \
-              -p:ContinuousIntegrationBuild=true -p:Version="$VERSION"
+            sh -c 'sh scripts/pack_iya_pep.sh iya-pep.commit /nupkg \
+              && dotnet pack "$PROJECT" -c Release -o /src/artifacts \
+                -p:IyaPep=true -p:ContinuousIntegrationBuild=true -p:Version="$VERSION"'
           package=$(ls artifacts/*.nupkg)
+          unzip -l "$package" | grep -q "lib/net10.0/IyaSec.IyaPep.dll" \
+            || { echo "$package does not carry IyaSec.IyaPep.dll"; exit 1; }
           case "$package" in
             *"$VERSION.nupkg") echo "package=$package" >> "$GITHUB_OUTPUT" ;;
             *) echo "expected one package of $VERSION, found $package"; exit 1 ;;

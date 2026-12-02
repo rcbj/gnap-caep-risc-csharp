@@ -13,13 +13,13 @@ using Microsoft.Extensions.Logging;
 
 namespace IyaSec.Gnap.Tests;
 
-public class SsfTests
+public partial class SsfTests
 {
     static readonly RSA Private = RSA.Create(2048);
     static readonly RSA Other = RSA.Create(2048);
     static readonly JsonObject Jwk = TestCrypto.RsaJwk(Private, "k1");
 
-    sealed class Quiet : ISignalsLog
+    internal sealed class Quiet : ISignalsLog
     {
         public void Info(string message) { }
         public void Warn(string message) { }
@@ -127,7 +127,7 @@ public class SsfTests
         public string Token;
     }
 
-    sealed class TxState
+    internal sealed class TxState
     {
         public string Base;
         public int Streams;
@@ -153,6 +153,11 @@ public class SsfTests
         }
 
         public void Stop() => app.StopAsync().GetAwaiter().GetResult();
+
+        public int AckedCount()
+        {
+            lock (gate) return Acked.Count;
+        }
 
         public string Deliver(string eventType, JsonObject subId, JsonObject extra, RSA key)
         {

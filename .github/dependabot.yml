@@ -31,3 +31,13 @@ updates:
     groups:
       docker-minor-and-patch:
         update-types: [minor, patch]
+    # The libraries target net10.0. An SDK 11 image has only Microsoft.NETCore.App 11,
+    # so dotnet test aborts, and a net10.0 app does not roll forward onto a net11-only
+    # runtime or aspnet image. Minor and patch updates of the 10 tags stay open.
+    ignore:
+      - dependency-name: "mcr.microsoft.com/dotnet/sdk"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "mcr.microsoft.com/dotnet/aspnet"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "mcr.microsoft.com/dotnet/runtime"
+        update-types: ["version-update:semver-major"]

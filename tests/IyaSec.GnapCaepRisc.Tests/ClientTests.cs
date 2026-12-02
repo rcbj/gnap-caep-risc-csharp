@@ -18,7 +18,10 @@ using Microsoft.Extensions.Logging;
 
 namespace IyaSec.Gnap.Tests;
 
-public class ClientTests
+// The authorization server stub is one per process: the classes that use it
+// (this one and PepTests) run one at a time.
+[Collection("AuthStub")]
+public partial class ClientTests
 {
     static readonly RSA IdKey = RSA.Create(2048);
     static readonly JsonObject IdJwk = TestCrypto.RsaJwk(IdKey, "id1");
@@ -27,11 +30,13 @@ public class ClientTests
     static string IdToken(string issuer, string aud, string sub)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        return TestCrypto.SignJws(new JsonObject { ["alg"] = "RS256", ["kid"] = "id1", ["typ"] = "JWT" }, new JsonObject
+        var payload = new JsonObject
         {
             ["iss"] = issuer, ["aud"] = aud, ["sub"] = sub, ["exp"] = now + 600, ["iat"] = now,
             ["email"] = sub + "@example.com", ["sid"] = "sess-1", ["name"] = "Ada"
-        }, IdKey);
+        };
+        foreach (var entry in As.ClaimSnapshot()) payload[entry.Key] = entry.Value?.DeepClone();
+        return TestCrypto.SignJws(new JsonObject { ["alg"] = "RS256", ["kid"] = "id1", ["typ"] = "JWT" }, payload, IdKey);
     }
 
     [Fact]
@@ -147,7 +152,7 @@ public class ClientTests
         var digest2 = FinishHash(nextRequest["interact"]["finish"]["nonce"].GetValue<string>(), "ref-a");
         err = Assert.Throws<GnapException>(() => audience.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest2, ["interact_ref"] = "ref-a" }, new[] { nextResult.Pending.Id }));
         Assert.Contains("id_token is for", err.Message);
-        As.Aud = "gnap-caep-risc-demo";
+        As.Aud = "gnap-caep-risc-csharp-demo";
         As.IssSub = "other-user";
         As.Sub = "user-1";
         var (thirdResult, third) = Started(gnap);
@@ -160,7 +165,7 @@ public class ClientTests
     public void AcceptsTheApplicationIdentifierAsTheIdTokenAudience()
     {
         As.Reset();
-        As.Aud = "gnap-caep-risc-demo";
+        As.Aud = "gnap-caep-risc-csharp-demo";
         As.Sub = "user-2";
         var gnap = ClientFor("httpsig");
         var (result, request) = Started(gnap);
@@ -198,13 +203,19 @@ public class ClientTests
         Assert.Equal(2, Regex.Matches(new GnapClient(cfg).Tls().Cert, "BEGIN CERTIFICATE").Count);
     }
 
-    static GnapClient ClientFor(string proof)
+    static GnapClient ClientFor(string proof) => new(ConfigLoader.Resolve(ConfigJson(proof), "."));
+
+    internal static string GrantEndpoint() => As.Base + "/gnap";
+
+    internal static void ResetAuthServer() => As.Reset();
+
+    internal static JsonObject ConfigJson(string proof)
     {
-        return new GnapClient(ConfigLoader.Resolve(new JsonObject
+        return new JsonObject
         {
             ["grantEndpoint"] = As.Base + "/gnap",
             ["idTokenIssuer"] = As.Base,
-            ["application"] = "gnap-caep-risc-demo",
+            ["application"] = "gnap-caep-risc-csharp-demo",
             ["display"] = new JsonObject { ["name"] = "GNAP CAEP RISC demo", ["uri"] = "http://127.0.0.1:3000/" },
             ["access"] = new JsonArray("ssf.read", "ssf.manage"),
             ["subIdFormats"] = new JsonArray("iss_sub", "account", "opaque"),
@@ -215,7 +226,7 @@ public class ClientTests
             ["finishUri"] = "http://127.0.0.1:3000/callback",
             ["finishMethod"] = "redirect",
             ["tlsCa"] = As.ServerCertPem
-        }, "."));
+        };
     }
 
     static (GrantResult Result, JsonObject Request) Started(GnapClient gnap)
@@ -256,6 +267,8 @@ public class ClientTests
         public string Sub = "user-1";
         public string IssSub;
         public List<Seen> Seen = new();
+        public int ClientGrants;
+        public HashSet<string> Connections = new();
         readonly object gate = new();
         ECDsa publicKey;
         string kid;
@@ -294,11 +307,19 @@ public class ClientTests
             return stub;
         }
 
+        public readonly JsonObject ClaimExtras = new();
+
+        public JsonObject ClaimSnapshot()
+        {
+            lock (gate) return ClaimExtras.DeepClone().AsObject();
+        }
+
         public void Reset()
         {
             lock (gate)
             {
                 Seen = new List<Seen>();
+                Connections = new HashSet<string>();
                 Foreign = false;
                 Bearer = false;
                 TooFast = false;
@@ -307,6 +328,7 @@ public class ClientTests
                 Aud = "instance-1";
                 Sub = "user-1";
                 IssSub = null;
+                ClaimExtras.Clear();
             }
         }
 
@@ -332,7 +354,11 @@ public class ClientTests
                 Detached = ctx.Request.Headers["detached-jws"].ToString(),
                 Cert = fp
             };
-            lock (gate) Seen.Add(call);
+            lock (gate)
+            {
+                Seen.Add(call);
+                Connections.Add(ctx.Connection.Id);
+            }
             var problem = Verify(ctx, raw, Base + path);
             if (problem != null)
             {
@@ -394,13 +420,32 @@ public class ClientTests
                 await Write(ctx, 200, new JsonObject { ["keys"] = new JsonArray(idJwk.DeepClone()) });
                 return;
             }
+            if (path == "/gnap" && ctx.Request.Method == "POST" && JsonNode.Parse(raw)?["interact"] == null)
+            {
+                // A client-only grant (RFC 9635 1.6.2): no interaction, no subject.
+                int n;
+                lock (gate) n = ++ClientGrants;
+                await Write(ctx, 200, new JsonObject
+                {
+                    ["instance_id"] = "instance-1",
+                    ["access_token"] = new JsonObject
+                    {
+                        ["value"] = "app-token",
+                        ["access"] = new JsonArray("ssf.read", "ssf.manage"),
+                        ["expires_in"] = 3600,
+                    },
+                });
+                return;
+            }
             if (path == "/gnap" && ctx.Request.Method == "POST")
             {
                 var cont = foreign ? "https://evil.example/continue" : Base + "/continue";
                 await Write(ctx, 200, new JsonObject
                 {
                     ["instance_id"] = "instance-1",
-                    ["interact"] = new JsonObject { ["redirect"] = Base + "/interact/1", ["finish"] = "server-nonce" },
+                    // The redirect names the client's finish nonce, so a test
+                    // driving several browsers knows which interaction is whose.
+                    ["interact"] = new JsonObject { ["redirect"] = Base + "/interact/" + Uri.EscapeDataString(JsonNode.Parse(raw)?["interact"]?["finish"]?["nonce"]?.GetValue<string>() ?? "1"), ["finish"] = "server-nonce" },
                     ["continue"] = new JsonObject
                     {
                         ["uri"] = cont,
@@ -422,6 +467,10 @@ public class ClientTests
                     await Write(ctx, 200, new JsonObject { ["instance_id"] = "instance-1" });
                     return;
                 }
+                // An interact_ref of the form "as:<name>" signs in <name> (the
+                // demo tests sign in several people); otherwise Sub.
+                var interactRef = JsonNode.Parse(raw)?["interact_ref"]?.GetValue<string>() ?? "";
+                if (interactRef.StartsWith("as:", StringComparison.Ordinal)) sub = interactRef[3..];
                 var subjectSub = string.IsNullOrEmpty(issSub) ? sub : issSub;
                 var token = new JsonObject
                 {
