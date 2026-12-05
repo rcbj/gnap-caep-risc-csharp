@@ -41,7 +41,7 @@ WORKDIR /app
 COPY scripts scripts
 
 # The browser of scripts/live_iya_sts.py --ui. Only that run builds this stage.
-FROM mcr.microsoft.com/playwright/python:v1.65.2-noble AS ui-browser
+FROM mcr.microsoft.com/playwright/python:v1.65.3-noble AS ui-browser
 RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
 WORKDIR /ui
 COPY scripts/live_ui_browser.py live_ui_browser.py
