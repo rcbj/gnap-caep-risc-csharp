@@ -76,7 +76,7 @@ PROFILE = {
     "configure": ["python3", "scripts/configure_iya_sts.py"],
     "config_file": "demo/gnap.json",
     "password_env": "GNAP_DEMO_USER_PASSWORD",
-    "test_user": "gnap-demo-user",
+    "test_user": "gnap-caep-risc-csharp-demo-user",
 }
 
 # --pep reads its names from the install script. That import does not load this library.
@@ -86,7 +86,7 @@ from configure_iya_sts import (  # noqa: E402
 )
 
 PEP_LOCAL_CONFIG = "gnap.pep-local.json"
-DENIED_USER = "gnap-demo-denied"
+DENIED_USER = "gnap-caep-risc-csharp-demo-denied"
 DENIED_VALUE = "not-abc123"
 POLICY_FIXTURE = ROOT / "tests" / "demo_orders_policy.xml"
 PLAYWRIGHT_IMAGE = "mcr.microsoft.com/playwright/python:v1.49.0-noble"
@@ -604,7 +604,7 @@ def wait_for(driver, predicate, what):
 
 
 def add_denied_user(client, sts_origin, token, password):
-    """gnap-demo-denied, in the first user's groups, with attr1=not-abc123."""
+    """gnap-caep-risc-csharp-demo-denied, in the first user's groups, with attr1=not-abc123."""
     admin_ok(client, sts_origin, token, "/admin-api/users/create", {
         "username": DENIED_USER, "invent": False, "credential": "password",
         "password": password, "passwordConfirm": password, "attributes": user_attributes(DENIED_USER),
