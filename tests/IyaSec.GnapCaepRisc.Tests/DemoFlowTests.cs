@@ -19,8 +19,8 @@ namespace IyaSec.Gnap.Tests;
 /// </summary>
 public partial class ClientTests
 {
-    const string GnapAllowed = "gnap-demo-user";
-    const string GnapDenied = "gnap-demo-denied";
+    const string GnapAllowed = "gnap-caep-risc-csharp-demo-user";
+    const string GnapDenied = "gnap-caep-risc-csharp-demo-denied";
 
     [Fact]
     public async Task DemoFlowMatchesThePolicy()

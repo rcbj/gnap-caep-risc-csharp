@@ -87,7 +87,7 @@ ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/g
 ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/gnap.json --pep
 ```
 
-`--pep` is local when the mode is left out (`--pep central` asks iya-sts for every decision; `--pep-name` defaults to `pep-gnap-demo`). It creates the PEP service account, a P-256 key at `demo/generated/pep-key.pem` (mode 0600), the catalogue row `subject.acr`, and the application's own policy. `GET /attribute-protected` is 200 when `attr1` is `abc123`. `GET /orders/42` is 200 when `acr` is present. `POST /orders/42` is 403. Both pages are 401 signed out. The signed-in page shows the username, not `sub` alone. See [docs/remote-pep.md](docs/remote-pep.md).
+`--pep` is local when the mode is left out (`--pep central` asks iya-sts for every decision; `--pep-name` defaults to `pep-gnap-caep-risc-csharp-demo`). It creates the PEP service account, a P-256 key at `demo/generated/pep-key.pem` (mode 0600), the catalogue row `subject.acr`, and the application's own policy. `GET /attribute-protected` is 200 when `attr1` is `abc123`. `GET /orders/42` is 200 when `acr` is present. `POST /orders/42` is 403. Both pages are 401 signed out. The signed-in page shows the username, not `sub` alone. See [docs/remote-pep.md](docs/remote-pep.md).
 
 Under product-mode PKI trust (`gnap.mtlsTrust` `pki`, or `auto` when `GET /mode` reports `product`) and `keyProof` `mtls`, the install script still calls `issue-tls-client-certificate` and replaces the generated key with the realm-issued certificate. The certificate's subject is the one the realm wrote. A certificate that is already not self-signed is kept.
 

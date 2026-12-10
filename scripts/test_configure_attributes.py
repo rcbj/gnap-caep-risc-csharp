@@ -75,14 +75,14 @@ class TestAttributeTests(unittest.TestCase):
         return configure_iya_sts.files_of(DEMO_CONFIG, "")
 
     def test_the_plan_defines_and_sets_attr1_for_the_test_user_without_pep(self):
-        calls = configure_iya_sts.plan_for(self.files(), BASE, "gnap-demo-user", "{}")
+        calls = configure_iya_sts.plan_for(self.files(), BASE, "gnap-caep-risc-csharp-demo-user", "{}")
         attribute = [call for call in calls if call["when"] == "attribute"]
         self.assertEqual([call["path"] for call in attribute], [
             f"{BASE}/admin-api/policies/define-person-attribute",
             f"{BASE}/admin-api/users/set-attribute",
         ])
         self.assertEqual(attribute[0]["body"]["name"], "attr1")
-        self.assertEqual(attribute[1]["body"], {"user": "gnap-demo-user", "attribute": "attr1", "value": "abc123"})
+        self.assertEqual(attribute[1]["body"], {"user": "gnap-caep-risc-csharp-demo-user", "attribute": "attr1", "value": "abc123"})
 
     def test_no_test_user_no_attribute_calls(self):
         calls = configure_iya_sts.plan_for(self.files(), BASE, None, "{}")
@@ -99,7 +99,7 @@ class TestAttributeTests(unittest.TestCase):
                 os.environ["PORT"] = saved
         text = out.getvalue()
         self.assertIn("/admin-api/policies/define-person-attribute  # attribute:", text)
-        self.assertIn("/admin-api/users/set-attribute  # attribute: give gnap-demo-user attr1=abc123", text)
+        self.assertIn("/admin-api/users/set-attribute  # attribute: give gnap-caep-risc-csharp-demo-user attr1=abc123", text)
 
     def test_attr1_is_set_with_or_without_pep(self):
         source = Path(configure_iya_sts.__file__).read_text(encoding="utf-8")
