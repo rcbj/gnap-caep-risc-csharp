@@ -28,6 +28,8 @@ Tests use an in-process stub on 127.0.0.1. They do not need a live authorization
 
 `tlsCa` (default `generated/idp-ca.pem`, relative to `demo/`) is set by the install script, which writes the whole chain from `GET /tls/server-certificate` (leaf, TLS Issuing CA, Intermediate, Root; the handshake's chain as a fallback) to that file. The demo image carries it from build time: `.dockerignore` admits only that file under `demo/generated`, and `COPY demo demo` takes it in; a build without it (CI, a fresh clone) succeeds. Rebuild the image after running the install script against a different iya-sts. The refresh at start stays, but is not the only way the chain gets in; `TLS_CA_REFRESH=0` turns it off, and the live script runs the demo that way and reports `tlsCaInImage`.
 
+Signature algorithms: `SignatureAlgorithms.cs` (the same file in the four C# libraries; change it in all of them) verifies every JWS algorithm iya-sts 1.2.0 signs (RS/PS/ES*, ES256K, EdDSA on Ed25519 and Ed448 by the key's `crv`, `Ed25519`, ML-DSA-44/65/87, SLH-DSA-SHA2/SHAKE-128s, the seven composite ML-DSA algorithms in their -07 and -03 encodings). NIST RSA/ECDSA use .NET; Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use BouncyCastle.Cryptography (MIT) because .NET 10 has no EdDSA and its MLDsa/SlhDsa need OpenSSL 3.5 (SlhDsa is still experimental). `tests/*/vectors` holds iya-sts's interop vectors (data only); `SignatureVectorTests` runs them all and fails when a listed algorithm has no vector that verifies.
+
 ## Layout
 
 - `src/IyaSec.GnapCaepRisc` the client, key proofs (mtls, httpsig, jwsd), `EmbeddedPep.cs` (the embedded PEP, which references `IyaSec.IyaPep` and does not vendor it), and one poll stream

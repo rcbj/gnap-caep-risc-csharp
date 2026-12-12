@@ -55,6 +55,12 @@ The client's calls are synchronous: `FinishRedirect` and `FinishPush` block the 
 
 `ssf.addSubjects` omitted or `true` adds each signed-in person to the stream and removes them after their last sign-out. `false` turns that off. Any other value fails with `ssf.addSubjects must be true or false`. The flag stays on `Config` and is not stored inside the `ssf` object. A refusal is reported once and does not fail the sign-in. When a PEP wants policy events, the receiver also adds the application itself and never removes it.
 
+## Signature algorithms
+
+Security Event Tokens and the subject's ID token (`JwsVerify.Compact`) verify with every algorithm in `SignatureAlgorithms.Jws`: RS256, RS384, RS512, PS256, PS384, PS512 (RSA, 2048 bits or more), ES256, ES384, ES512, ES256K (RFC 8812), EdDSA (RFC 8037) on Ed25519 and Ed448 (the published key's `crv` decides, and must be the curve of the key used), `Ed25519`, ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204, `AKP` keys of RFC 9964), SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-128s (FIPS 205), and the composites ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384, ML-DSA-44-Ed25519, ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (draft-ietf-jose-pq-composite-sigs; both the -07 and the -03 ECDSA encodings are read, and both halves must verify). The algorithm comes from this list and the key, never from the token alone: the key's `kty` must suit it, and an `AKP` key's `alg` must name it.
+
+RSA and ECDSA on the NIST curves use .NET's own cryptography. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006). The test suite runs every vector in `tests/*/vectors` (made by iya-sts's signer; see its README) and fails when a listed algorithm has no vector that verifies.
+
 ## Embedded PEP
 
 Ask iya-sts whether a signed-in person may act on a resource. **[docs/remote-pep.md](docs/remote-pep.md)** is the full guide. [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206). The engine is [`iya-pep-csharp`](https://github.com/rcbj/iya-pep-csharp) at the commit in `iya-pep.commit`, built in with `-p:IyaPep=true`, namespace `IyaSec.IyaPep`. Thumbprints are `SigningKey.PemThumbprint`.

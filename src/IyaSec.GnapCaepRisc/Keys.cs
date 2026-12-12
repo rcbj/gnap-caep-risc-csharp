@@ -31,7 +31,6 @@ public static class Keys
 {
     public static readonly string[] Proofs = { "mtls", "httpsig", "jwsd" };
     static readonly Regex CertRe = new(@"-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----", RegexOptions.Compiled);
-    static readonly Regex B64UrlRe = new(@"^[A-Za-z0-9_-]*$", RegexOptions.Compiled);
 
     public static string Pem(string label, byte[] der)
     {
@@ -107,40 +106,13 @@ public static class Keys
         throw new GnapException("config", "a key of this type is not a GNAP client key this library loads");
     }
 
-    public static bool Verify(JsonObject jwk, string alg, byte[] data, byte[] signature)
-    {
-        try
-        {
-            var kty = jwk["kty"]?.GetValue<string>();
-            if (kty == "RSA")
-            {
-                using var rsa = RSA.Create();
-                rsa.ImportParameters(new RSAParameters
-                {
-                    Modulus = Strict(jwk["n"]?.GetValue<string>(), "signature"),
-                    Exponent = Strict(jwk["e"]?.GetValue<string>(), "signature")
-                });
-                var padding = alg.StartsWith("PS") ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-                return rsa.VerifyData(data, signature, HashFor(alg), padding);
-            }
-            if (kty == "EC")
-            {
-                using var ec = ECDsa.Create(new ECParameters
-                {
-                    Curve = CurveOf(jwk["crv"]?.GetValue<string>()),
-                    Q = new ECPoint
-                    {
-                        X = Pad(Strict(jwk["x"]?.GetValue<string>(), "signature"), SizeOf(jwk["crv"]?.GetValue<string>())),
-                        Y = Pad(Strict(jwk["y"]?.GetValue<string>(), "signature"), SizeOf(jwk["crv"]?.GetValue<string>()))
-                    }
-                });
-                return ec.VerifyData(data, signature, HashFor(alg), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-            }
-        }
-        catch (GnapException) { throw; }
-        catch { return false; }
-        return false;
-    }
+    /// <summary>
+    /// Verifies a JWS signature with one published JWK, by every algorithm in
+    /// <see cref="SignatureAlgorithms.Jws"/>: RSA, ECDSA (P-256/384/521, secp256k1), EdDSA on
+    /// Ed25519 or Ed448 (the key's crv decides), ML-DSA, SLH-DSA and composite ML-DSA.
+    /// </summary>
+    public static bool Verify(JsonObject jwk, string alg, byte[] data, byte[] signature) =>
+        SignatureAlgorithms.VerifyJws(alg, name => JsonUtil.Str(jwk[name]), data, signature);
 
     public static string Fingerprint(System.Security.Cryptography.X509Certificates.X509Certificate2 cert)
     {
@@ -277,16 +249,6 @@ public static class Keys
         _ => throw new GnapException("config", "a key of this type is not a GNAP client key this library loads")
     };
 
-    static ECCurve CurveOf(string name) => name switch
-    {
-        "P-256" => ECCurve.NamedCurves.nistP256,
-        "P-384" => ECCurve.NamedCurves.nistP384,
-        "P-521" => ECCurve.NamedCurves.nistP521,
-        _ => throw new GnapException("signature", "the key cannot be read: unsupported curve")
-    };
-
-    static int SizeOf(string name) => name switch { "P-256" => 32, "P-384" => 48, "P-521" => 66, _ => 0 };
-
     static HashAlgorithmName HashFor(string alg) => alg switch
     {
         "ES256" or "RS256" or "PS256" => HashAlgorithmName.SHA256,
@@ -309,13 +271,5 @@ public static class Keys
         var outp = new byte[size];
         Buffer.BlockCopy(raw, 0, outp, size - raw.Length, raw.Length);
         return outp;
-    }
-
-    static byte[] Strict(string value, string what)
-    {
-        if (value == null || !B64UrlRe.IsMatch(value))
-            throw new GnapException("signature", "the JWS " + what + " is not base64url");
-        try { return JsonUtil.B64UrlDecode(value); }
-        catch { throw new GnapException("signature", "the JWS " + what + " is not base64url"); }
     }
 }
