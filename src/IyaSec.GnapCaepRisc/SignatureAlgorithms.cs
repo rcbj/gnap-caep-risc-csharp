@@ -3,9 +3,7 @@
 
 #nullable enable
 
-using System.Formats.Asn1;
 using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Digests;
@@ -20,8 +18,7 @@ namespace IyaSec.Gnap;
 /// Every signature an iya-sts release 1.2.0 issuer can put on what this library receives: the JWS
 /// algorithms of RFC 7518, RFC 8037 (EdDSA on Ed25519 and Ed448, the key's crv decides), RFC 8812
 /// (ES256K), RFC 9964 (ML-DSA, AKP keys), SLH-DSA (FIPS 205) and composite ML-DSA
-/// (draft-ietf-jose-pq-composite-sigs -03 and -07 encodings), and the XML Signature methods of
-/// RFC 9231 (RSA, ECDSA) and draft-eastlake-rfc9231bis-xmlsec-uris-11 (ML-DSA, SLH-DSA).
+/// (draft-ietf-jose-pq-composite-sigs -03 and -07 encodings).
 /// RSA and ECDSA on the NIST curves use the platform (System.Security.Cryptography); Ed25519,
 /// Ed448, secp256k1, ML-DSA (with a context string) and SLH-DSA use BouncyCastle.Cryptography,
 /// so the result is the same on every operating system .NET 10 runs on. Verification never
@@ -294,90 +291,6 @@ public static class SignatureAlgorithms
         }
         var mlOk = VerifyMlDsa(ml, publicKey[..ml.PublicKey], message, signature[..ml.Signature], label);
         return trad && mlOk;
-    }
-
-    // ---------------------------------------------------------------- XML Signature
-
-    /// <summary>An XML Signature method (SignatureMethod Algorithm URI) and how to verify it.</summary>
-    public sealed record XmlMethod(string Uri, string Name, string Kind, HashAlgorithmName Hash, string? Oid);
-
-    /// <summary>The ECDSA SignatureMethod URIs of RFC 9231.</summary>
-    public const string XmlEcdsaSha256 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
-    public const string XmlEcdsaSha384 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
-
-    /// <summary>
-    /// The XML Signature methods this library verifies: RSA PKCS #1 v1.5 and ECDSA (RFC 9231), and
-    /// ML-DSA and SLH-DSA, pure with an empty context, by the URIs of
-    /// draft-eastlake-rfc9231bis-xmlsec-uris-11 (an individual draft: the URIs may change).
-    /// </summary>
-    public static readonly IReadOnlyList<XmlMethod> Xml = new[]
-    {
-        new XmlMethod("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", "rsa-sha256", "RSA", HashAlgorithmName.SHA256, null),
-        new XmlMethod("http://www.w3.org/2001/04/xmldsig-more#rsa-sha384", "rsa-sha384", "RSA", HashAlgorithmName.SHA384, null),
-        new XmlMethod("http://www.w3.org/2001/04/xmldsig-more#rsa-sha512", "rsa-sha512", "RSA", HashAlgorithmName.SHA512, null),
-        new XmlMethod(XmlEcdsaSha256, "ecdsa-sha256", "ECDSA", HashAlgorithmName.SHA256, null),
-        new XmlMethod(XmlEcdsaSha384, "ecdsa-sha384", "ECDSA", HashAlgorithmName.SHA384, null),
-        new XmlMethod("http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44", "ml-dsa-44", "ML-DSA-44", default, "2.16.840.1.101.3.4.3.17"),
-        new XmlMethod("http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65", "ml-dsa-65", "ML-DSA-65", default, "2.16.840.1.101.3.4.3.18"),
-        new XmlMethod("http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87", "ml-dsa-87", "ML-DSA-87", default, "2.16.840.1.101.3.4.3.19"),
-        new XmlMethod("http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s", "slh-dsa-sha2-128s", "SLH-DSA-SHA2-128s", default, "2.16.840.1.101.3.4.3.20"),
-    };
-
-    /// <summary>The method for a SignatureMethod URI, or null when this library does not verify it.</summary>
-    public static XmlMethod? XmlMethodOf(string? uri) => Xml.FirstOrDefault(method => method.Uri == uri);
-
-    /// <summary>
-    /// Verifies an XML SignatureValue over the canonical SignedInfo octets with the public key of a
-    /// configured certificate. RSA needs at least <see cref="MinRsaBits"/> bits; ECDSA needs P-256
-    /// or stronger and takes the raw r || s of XML Signature 1.1 (DER is also read); ML-DSA and
-    /// SLH-DSA need the certificate's subjectPublicKeyInfo to name that algorithm (RFC 9881, RFC 9909).
-    /// </summary>
-    public static bool VerifyXml(string methodUri, X509Certificate2 certificate, byte[] signedInfo, byte[] signature)
-    {
-        try
-        {
-            var method = XmlMethodOf(methodUri);
-            if (method == null) return false;
-            switch (method.Kind)
-            {
-                case "RSA":
-                {
-                    using var rsa = certificate.GetRSAPublicKey();
-                    if (rsa == null || rsa.KeySize < MinRsaBits) return false;
-                    return rsa.VerifyData(signedInfo, signature, method.Hash, RSASignaturePadding.Pkcs1);
-                }
-                case "ECDSA":
-                {
-                    using var ec = certificate.GetECDsaPublicKey();
-                    if (ec == null || ec.KeySize < 256) return false;
-                    var field = (ec.KeySize + 7) / 8;
-                    if (signature.Length == 2 * field)
-                        return ec.VerifyData(signedInfo, signature, method.Hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-                    return ec.VerifyData(signedInfo, signature, method.Hash, DSASignatureFormat.Rfc3279DerSequence);
-                }
-            }
-            var raw = SubjectPublicKey(certificate, method.Oid!);
-            if (raw == null) return false;
-            if (MlDsas.TryGetValue(method.Kind, out var ml)) return VerifyMlDsa(ml, raw, signedInfo, signature, null);
-            if (SlhDsas.TryGetValue(method.Kind, out var slh)) return VerifySlhDsa(slh, raw, signedInfo, signature);
-            return false;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>The subjectPublicKey octets of a certificate whose AlgorithmIdentifier is <paramref name="oid"/> with absent parameters.</summary>
-    static byte[]? SubjectPublicKey(X509Certificate2 certificate, string oid)
-    {
-        var reader = new AsnReader(certificate.PublicKey.ExportSubjectPublicKeyInfo(), AsnEncodingRules.DER);
-        var spki = reader.ReadSequence();
-        var algorithm = spki.ReadSequence();
-        if (algorithm.ReadObjectIdentifier() != oid || algorithm.HasData) return null;
-        var bits = spki.ReadBitString(out var unused);
-        if (unused != 0 || spki.HasData || reader.HasData) return null;
-        return bits;
     }
 
     // ---------------------------------------------------------------- helpers
