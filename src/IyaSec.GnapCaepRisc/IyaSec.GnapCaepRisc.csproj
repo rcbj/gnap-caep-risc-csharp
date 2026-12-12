@@ -24,6 +24,15 @@
   </ItemGroup>
 
   <!--
+    BouncyCastle (MIT) verifies Ed25519, Ed448, secp256k1, ML-DSA (with a context string) and
+    SLH-DSA: .NET 10 has no EdDSA at all, and its MLDsa/SlhDsa need OpenSSL 3.5 or a recent
+    Windows build (SlhDsa is still [Experimental]). RSA and NIST-curve ECDSA stay on the platform.
+  -->
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+  </ItemGroup>
+
+  <!--
     Only with -p:IyaPep=true (Directory.Build.props). PrivateAssets: the package
     this library packs carries IyaSec.IyaPep.dll in its own lib folder rather
     than depending on a package nuget.org does not serve, so a release built
