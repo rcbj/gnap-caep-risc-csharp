@@ -11,8 +11,10 @@ namespace IyaSec.Gnap;
 public sealed class ClientKey
 {
     public string Proof { get; init; }
-    public ECDsa Ec { get; init; }
-    public RSA Rsa { get; init; }
+    /// <summary>The key that signs the httpsig and jwsd proofs (and, for mtls, the TLS handshake).</summary>
+    public JwsSigningKey Signer { get; init; }
+    public ECDsa Ec => Signer?.Ec;
+    public RSA Rsa => Signer?.Rsa;
     public string Thumb { get; init; }
     public string Alg { get; init; }
     public string Kid { get; init; }
@@ -20,11 +22,7 @@ public sealed class ClientKey
     public string CertPem { get; init; }
     public string ChainPem { get; init; }
 
-    public string PrivatePem()
-    {
-        byte[] der = Ec != null ? Ec.ExportPkcs8PrivateKey() : Rsa.ExportPkcs8PrivateKey();
-        return Keys.Pem("PRIVATE KEY", der);
-    }
+    public string PrivatePem() => Signer.ExportPkcs8Pem();
 }
 
 public static class Keys
@@ -38,22 +36,40 @@ public static class Keys
         return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
     }
 
-    public static ClientKey Load(string privatePem, string certificatePem, string proof)
+    public static ClientKey Load(string privatePem, string certificatePem, string proof) => Load(privatePem, certificatePem, proof, null);
+
+    /// <summary>
+    /// Loads the client instance key: a PEM private key (PKCS#8, SEC 1 or PKCS#1) or a private JWK
+    /// (RSA, EC, OKP, or AKP for ML-DSA, SLH-DSA and the composites). <paramref name="keyAlg"/>
+    /// chooses among the algorithms the key signs (an RSA key: RS256/384/512, PS256/384/512);
+    /// without it the key decides (RS256, ES256/384/512, ES256K, EdDSA, or the AKP key's alg).
+    /// </summary>
+    public static ClientKey Load(string privatePem, string certificatePem, string proof, string keyAlg)
     {
-        var (ec, rsa) = ParsePrivate(privatePem);
-        var jwk = PublicJwk(ec, rsa);
+        JwsSigningKey signer;
+        string alg;
+        try
+        {
+            signer = JwsSigningKey.Parse(privatePem);
+            alg = signer.Choose(keyAlg, null, "keyAlg");
+        }
+        catch (ArgumentException err) { throw new GnapException("config", "the private key could not be used: " + err.Message, err); }
+        var jwk = signer.PublicJwk();
+        jwk["alg"] = alg;
+        jwk["kid"] = signer.Thumbprint();
         System.Security.Cryptography.X509Certificates.X509Certificate2 cert = null;
         if (!string.IsNullOrWhiteSpace(certificatePem))
         {
             cert = ParseCert(certificatePem);
-            if (!SamePublic(ec, rsa, cert))
+            if (!signer.SubjectPublicKeyInfo().AsSpan().SequenceEqual(cert.PublicKey.ExportSubjectPublicKeyInfo()))
                 throw new GnapException("config", "the certificate is not the public half of the private key");
         }
         var chosen = proof;
         if (string.IsNullOrEmpty(chosen)) chosen = cert != null ? "mtls" : "httpsig";
+        if (chosen == "mtls" && !signer.UsableForTls)
+            throw new GnapException("config", "keyProof \"mtls\" needs an RSA or EC P-256/P-384/P-521 key: .NET TLS cannot present a client certificate for the " + signer.Describe());
         if (chosen == "mtls" && cert == null)
             throw new GnapException("config", "keyProof \"mtls\" needs certificate");
-        var alg = jwk["alg"]!.GetValue<string>();
         var kid = jwk["kid"]!.GetValue<string>();
         if (chosen == "mtls")
         {
@@ -62,14 +78,14 @@ public static class Keys
             var chain = blocks.Count == 0 ? new List<string> { certificatePem } : blocks;
             return new ClientKey
             {
-                Proof = "mtls", Ec = ec, Rsa = rsa, Thumb = JsonUtil.B64Url(SHA256.HashData(cert.RawData)),
+                Proof = "mtls", Signer = signer, Thumb = JsonUtil.B64Url(SHA256.HashData(cert.RawData)),
                 Alg = alg, Kid = kid, Jwk = jwk, CertPem = leaf,
                 ChainPem = string.Join("\n", chain.Select(b => b.Trim())) + "\n"
             };
         }
         return new ClientKey
         {
-            Proof = chosen, Ec = ec, Rsa = rsa, Thumb = kid, Alg = alg, Kid = kid, Jwk = jwk,
+            Proof = chosen, Signer = signer, Thumb = kid, Alg = alg, Kid = kid, Jwk = jwk,
             CertPem = certificatePem ?? ""
         };
     }
@@ -83,27 +99,23 @@ public static class Keys
             return new JsonObject { ["proof"] = "mtls", ["cert"] = key.CertPem.Trim() };
         }
         var jwk = new JsonObject { ["kty"] = key.Jwk["kty"]!.GetValue<string>() };
-        foreach (var name in new[] { "crv", "x", "y", "n", "e" })
+        foreach (var name in new[] { "crv", "x", "y", "n", "e", "pub" })
             if (key.Jwk[name] != null) jwk[name] = key.Jwk[name]!.GetValue<string>();
         jwk["alg"] = key.Alg;
         jwk["kid"] = key.Kid;
         return new JsonObject { ["proof"] = key.Proof, ["jwk"] = jwk };
     }
 
+    /// <summary>
+    /// Signs an httpsig signature base or a jwsd signing input with the key's algorithm
+    /// (<see cref="ClientKey.Alg"/>), in the JWS signature format (RFC 9421 section 3.3.7 uses the
+    /// same octets for a JWS-named algorithm).
+    /// </summary>
     public static byte[] Sign(ClientKey key, byte[] data)
     {
-        if (key.Ec != null)
-        {
-            var hash = HashFor(key.Alg);
-            return key.Ec.SignData(data, hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-        }
-        if (key.Rsa != null)
-        {
-            var hash = HashFor(key.Alg);
-            var padding = key.Alg.StartsWith("PS") ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-            return key.Rsa.SignData(data, hash, padding);
-        }
-        throw new GnapException("config", "a key of this type is not a GNAP client key this library loads");
+        if (key.Signer == null) throw new GnapException("config", "a key of this type is not a GNAP client key this library loads");
+        try { return key.Signer.Sign(key.Alg, data); }
+        catch (ArgumentException err) { throw new GnapException("config", err.Message, err); }
     }
 
     /// <summary>
@@ -120,94 +132,13 @@ public static class Keys
         return string.Join(":", sum.Select(b => b.ToString("X2")));
     }
 
-    static (ECDsa, RSA) ParsePrivate(string text)
-    {
-        Exception last = null;
-        foreach (Match match in Regex.Matches(text, @"-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----"))
-        {
-            var label = match.Groups[1].Value;
-            byte[] der;
-            try { der = Convert.FromBase64String(Regex.Replace(match.Groups[2].Value, @"\s", "")); }
-            catch (Exception err) { last = err; continue; }
-            try
-            {
-                if (label == "PRIVATE KEY")
-                {
-                    try
-                    {
-                        var ec = ECDsa.Create();
-                        ec.ImportPkcs8PrivateKey(der, out _);
-                        return (ec, null);
-                    }
-                    catch
-                    {
-                        var rsa = RSA.Create();
-                        rsa.ImportPkcs8PrivateKey(der, out _);
-                        return (null, rsa);
-                    }
-                }
-                if (label == "EC PRIVATE KEY")
-                {
-                    var ec = ECDsa.Create();
-                    ec.ImportECPrivateKey(der, out _);
-                    return (ec, null);
-                }
-                if (label == "RSA PRIVATE KEY")
-                {
-                    var rsa = RSA.Create();
-                    rsa.ImportRSAPrivateKey(der, out _);
-                    return (null, rsa);
-                }
-            }
-            catch (Exception err) { last = err; }
-        }
-        if (last != null) throw new GnapException("config", "the private key could not be read: " + last.Message, last);
-        throw new GnapException("config", "the private key could not be read: no PEM key");
-    }
-
     static System.Security.Cryptography.X509Certificates.X509Certificate2 ParseCert(string text)
     {
         try { return System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPem(text); }
         catch (Exception err) { throw new GnapException("config", "the certificate could not be read: " + err.Message, err); }
     }
 
-    static bool SamePublic(ECDsa ec, RSA rsa, System.Security.Cryptography.X509Certificates.X509Certificate2 cert)
-    {
-        byte[] left = ec != null ? ec.ExportSubjectPublicKeyInfo() : rsa.ExportSubjectPublicKeyInfo();
-        byte[] right = cert.PublicKey.ExportSubjectPublicKeyInfo();
-        return left.AsSpan().SequenceEqual(right);
-    }
-
-    static JsonObject PublicJwk(ECDsa ec, RSA rsa)
-    {
-        JsonObject jwk;
-        if (ec != null)
-        {
-            var p = ec.ExportParameters(false);
-            var size = (ec.KeySize + 7) / 8;
-            jwk = new JsonObject
-            {
-                ["kty"] = "EC",
-                ["crv"] = CurveName(ec.KeySize),
-                ["x"] = JsonUtil.B64Url(Pad(p.Q.X, size)),
-                ["y"] = JsonUtil.B64Url(Pad(p.Q.Y, size))
-            };
-        }
-        else
-        {
-            var p = rsa.ExportParameters(false);
-            jwk = new JsonObject
-            {
-                ["kty"] = "RSA",
-                ["n"] = JsonUtil.B64Url(Unsigned(p.Modulus)),
-                ["e"] = JsonUtil.B64Url(Unsigned(p.Exponent))
-            };
-        }
-        jwk["alg"] = AlgOf(jwk);
-        jwk["kid"] = Thumb(jwk);
-        return jwk;
-    }
-
+    /// <summary>The RFC 7638 thumbprint of a public JWK (RSA, EC, OKP, or AKP over alg, kty, pub).</summary>
     public static string Thumb(JsonObject jwk)
     {
         var kty = jwk["kty"]!.GetValue<string>();
@@ -216,60 +147,9 @@ public static class Keys
             "EC" => "{\"crv\":\"" + jwk["crv"]!.GetValue<string>() + "\",\"kty\":\"EC\",\"x\":\"" + jwk["x"]!.GetValue<string>() + "\",\"y\":\"" + jwk["y"]!.GetValue<string>() + "\"}",
             "RSA" => "{\"e\":\"" + jwk["e"]!.GetValue<string>() + "\",\"kty\":\"RSA\",\"n\":\"" + jwk["n"]!.GetValue<string>() + "\"}",
             "OKP" => "{\"crv\":\"" + jwk["crv"]!.GetValue<string>() + "\",\"kty\":\"OKP\",\"x\":\"" + jwk["x"]!.GetValue<string>() + "\"}",
+            "AKP" => "{\"alg\":\"" + jwk["alg"]!.GetValue<string>() + "\",\"kty\":\"AKP\",\"pub\":\"" + jwk["pub"]!.GetValue<string>() + "\"}",
             _ => throw new GnapException("config", "a " + kty + " key is not a GNAP client key this library loads")
         };
         return JsonUtil.B64Url(SHA256.HashData(Encoding.ASCII.GetBytes(raw)));
-    }
-
-    static string AlgOf(JsonObject jwk)
-    {
-        if (jwk["alg"] is JsonValue existing && existing.TryGetValue<string>(out var alg) && alg != "" && alg != "none") return alg;
-        var kty = jwk["kty"]!.GetValue<string>();
-        if (kty == "EC")
-        {
-            var crv = jwk["crv"]?.GetValue<string>() ?? "(none)";
-            return crv switch
-            {
-                "P-256" => "ES256",
-                "P-384" => "ES384",
-                "P-521" => "ES512",
-                _ => throw new GnapException("config", "the curve " + crv + " has no signature algorithm")
-            };
-        }
-        if (kty == "RSA") return "RS256";
-        if (kty == "OKP") return "EdDSA";
-        throw new GnapException("config", "a " + kty + " key is not a GNAP client key this library loads");
-    }
-
-    static string CurveName(int bits) => bits switch
-    {
-        256 => "P-256",
-        384 => "P-384",
-        521 => "P-521",
-        _ => throw new GnapException("config", "a key of this type is not a GNAP client key this library loads")
-    };
-
-    static HashAlgorithmName HashFor(string alg) => alg switch
-    {
-        "ES256" or "RS256" or "PS256" => HashAlgorithmName.SHA256,
-        "ES384" or "RS384" or "PS384" => HashAlgorithmName.SHA384,
-        "ES512" or "RS512" or "PS512" => HashAlgorithmName.SHA512,
-        _ => throw new GnapException("config", "this library does not sign with " + alg)
-    };
-
-    static byte[] Unsigned(byte[] raw)
-    {
-        int i = 0;
-        while (i < raw.Length - 1 && raw[i] == 0) i++;
-        if (i == 0) return raw;
-        return raw[i..];
-    }
-
-    static byte[] Pad(byte[] raw, int size)
-    {
-        if (raw.Length == size) return raw;
-        var outp = new byte[size];
-        Buffer.BlockCopy(raw, 0, outp, size - raw.Length, raw.Length);
-        return outp;
     }
 }
