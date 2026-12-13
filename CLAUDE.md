@@ -30,6 +30,8 @@ Tests use an in-process stub on 127.0.0.1. They do not need a live authorization
 
 Signature algorithms: the README's [Signature algorithms](README.md#signature-algorithms) section is the one list of what the library verifies (Security Event Tokens and the GNAP `id_token` assertion, through `JwsVerify.Compact` and `SignatureAlgorithms.cs`), with its runtime (.NET for RSA and NIST ECDSA, BouncyCastle.Cryptography 2.7.0 for Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA). Change it with the code. `SignatureAlgorithms.cs` is the same file in the four C# libraries; change it in all of them. `SignatureVectorTests` holds the section: it runs iya-sts's interop vectors in `tests/IyaSec.GnapCaepRisc.Tests/vectors` (data only; regenerate with `sig-interop-vectors/generate.mjs`) and fails when an algorithm in `SignatureAlgorithms.Jws` has no vector that verifies.
 
+What the library signs and encrypts: the same README section's `### Signed by the library` (the GNAP key proofs `httpsig`, `jwsd` and `mtls` with the client instance key, from `Proofs.SignRequest`, `Proofs.DetachedJws`, `Keys.Sign`, `Keys.PublicJwk`) and the README's [Encryption algorithms](README.md#encryption-algorithms) section (no encryption or decryption; the other cryptography). Both are read from the code: change them when `Proofs`, `Keys` or `Http` change.
+
 ## Layout
 
 - `src/IyaSec.GnapCaepRisc` the client, key proofs (mtls, httpsig, jwsd), `EmbeddedPep.cs` (the embedded PEP, which references `IyaSec.IyaPep` and does not vendor it), and one poll stream

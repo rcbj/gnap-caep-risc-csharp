@@ -57,6 +57,8 @@ The client's calls are synchronous: `FinishRedirect` and `FinishPush` block the 
 
 ## Signature algorithms
 
+### Verified
+
 `SignatureAlgorithms.cs` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `JwsVerify.Compact`, which accepts exactly the algorithms in `SignatureAlgorithms.Jws`:
 
 | Algorithm | Kind | Verified on | Notes |
@@ -91,6 +93,26 @@ The client's calls are synchronous: `FinishRedirect` and `FinishPush` block the 
 - **Refused:** `none`, `HS256`/`HS384`/`HS512` and every other name not in the table, and a header with `crit`.
 - **Runtime:** RSA, and ECDSA on P-256, P-384 and P-521 (also the ECDSA half of a composite), use .NET's own `System.Security.Cryptography`. Ed25519, Ed448, secp256k1, ML-DSA and SLH-DSA use [BouncyCastle.Cryptography](https://www.nuget.org/packages/BouncyCastle.Cryptography) 2.7.0 (MIT): .NET 10 has no EdDSA, its `MLDsa` needs OpenSSL 3.5 or a recent Windows build (`MLDsa.IsSupported` is false on Ubuntu 24.04's OpenSSL 3.0 and on macOS), and its `SlhDsa` is still `[Experimental]` (SYSLIB5006). The library targets `net10.0`; the test image is `mcr.microsoft.com/dotnet/sdk:10.0`.
 - **Interop:** `SignatureVectorTests` runs every vector in `tests/IyaSec.GnapCaepRisc.Tests/vectors` (made by iya-sts's own signer) through `JwsVerify.Compact`: every valid one verifies, every invalid one is refused, and `EveryListedAlgorithmHasAVectorThatVerifies` fails if an algorithm in `SignatureAlgorithms.Jws` has no passing vector.
+
+### Signed by the library
+
+The library signs with one key: the client instance key (`privateKey`, with `certificate` for `mtls`), loaded by `Keys.Load`. The algorithm is not configured; it follows from the key (`Keys.PublicJwk`), and `Keys.Sign` makes the signature with .NET's `System.Security.Cryptography`.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| GNAP request proof, `httpsig` (HTTP Message Signatures, RFC 9421; `Proofs.SignRequest`) | `ES256` (= RFC 9421 `ecdsa-p256-sha256`), `ES384` (`ecdsa-p384-sha384`), `ES512` (ECDSA P-521, SHA-512, `r \|\| s`; RFC 9421 registers no name for it), `RS256` (`rsa-v1_5-sha256`) | `ES256` for a P-256 key | EC P-256 / P-384 / P-521 (PKCS#8 or SEC 1 PEM); RSA (PKCS#8 or PKCS#1 PEM; any size: the library sets no minimum). Ed25519 and other OKP keys are not loaded | `keyProof` `httpsig` (the default when no `certificate` is given); the key decides the algorithm. No `alg` signature parameter is sent: the grant server reads the algorithm from the registered key. Label `sig1`; covered components `"@method" "@target-uri"`, then `"content-digest"` (RFC 9530, `sha-256`) when the request has a body, then `"authorization"` when the request carries a token; parameters `created`, `nonce` (16 random bytes), `keyid` (the key's RFC 7638 thumbprint) and `tag="gnap"` |
+| GNAP request proof, `jwsd` (detached JWS, RFC 9635 §7.3.3; `Proofs.DetachedJws`) | `ES256`, `ES384`, `ES512`, `RS256` | as above | as above | `keyProof` `jwsd`. Header `alg`, `created`, `htm`, `kid`, `typ` `gnap-binding-jwsd`, `uri`, and `ath` (SHA-256 of the access token) when a token is sent; the payload is the base64url SHA-256 of the body, empty without one. Sent as `Detached-JWS` |
+| GNAP request proof, `mtls` (RFC 9635 §7.3.1) | the TLS client signature (.NET `SslStream`, TLS 1.2 or 1.3; `Http.ClientFor`) with the same key | — | the key of `certificate`, which must be the public half of `privateKey` | `keyProof` `mtls` (the default when `certificate` is given). The library signs nothing itself; the TLS handshake does |
+| Embedded PEP's RFC 7523 assertion and DPoP proofs (only with a `pep` section) | signed by the `IyaSec.IyaPep` package, not by this library: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more | `ES256` | EC P-256; RSA ≥ 2048 | `pep.assertionKey`; it must not be the client instance key ([docs/remote-pep.md](docs/remote-pep.md)) |
+
+- `Keys.Sign` would sign `PS256`/`PS384`/`PS512` with an RSA key, but `Keys.PublicJwk` always names an RSA key `RS256`, so the library never signs with RSA-PSS. It never signs EdDSA.
+- The library signs no DPoP proof, no client assertion and no request object of its own: GNAP binds every request to the client instance key through the proof above.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It sends and accepts no JWE, and it has no encryption key. TLS on the back channel is .NET's (`SocketsHttpHandler`, TLS 1.2 or 1.3, `Http`); the library only supplies the trust anchors (`tlsCa`) and, under `mtls`, the client certificate.
+
+**Other cryptography:** RFC 7638 JWK thumbprints (SHA-256) as the key's `kid`; the `mtls` key's SHA-256 certificate thumbprint; the RFC 9635 §4.2.3 interaction finish hash (SHA-256 of the two nonces, `interact_ref` and the grant endpoint; `Proofs.InteractionHash`), compared in constant time (`CryptographicOperations.FixedTimeEquals`), with each used hash refused a second time; the client finish nonce (24 bytes) and the `httpsig` nonce (16 bytes) from `RandomNumberGenerator`; RFC 9530 `Content-Digest` `sha-256`; `jwsd`'s `ath` (SHA-256); a SHA-256 of the TLS settings as the key of the cached HTTP clients (`Http.ClientFor`, not a secret).
 
 ## Embedded PEP
 
