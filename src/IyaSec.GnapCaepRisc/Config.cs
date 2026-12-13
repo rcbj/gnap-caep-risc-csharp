@@ -89,7 +89,13 @@ public static class ConfigLoader
         string certificate = null;
         if (!string.IsNullOrEmpty(JsonUtil.Str(raw["certificate"])))
             certificate = KeyValue(JsonUtil.Str(raw["certificate"]), baseDir, "the certificate");
-        var key = Keys.Load(privateKey, certificate, proof);
+        string keyAlg = null;
+        if (raw.ContainsKey("keyAlg") && raw["keyAlg"] != null)
+        {
+            keyAlg = (JsonUtil.Str(raw["keyAlg"]) ?? "").Trim();
+            if (keyAlg == "") throw new GnapException("config", "keyAlg must name a JWS algorithm, e.g. PS256 for an RSA key");
+        }
+        var key = Keys.Load(privateKey, certificate, proof, keyAlg);
         if (key.Proof == "mtls" && !grantEndpoint.StartsWith("https://"))
             throw new GnapException("config", "mutual TLS needs an https grant endpoint");
         var finishMethod = JsonUtil.Str(raw["finishMethod"]) ?? "redirect";
