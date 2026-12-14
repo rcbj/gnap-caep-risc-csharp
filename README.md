@@ -55,6 +55,10 @@ The client's calls are synchronous: `FinishRedirect` and `FinishPush` block the 
 
 `ssf.addSubjects` omitted or `true` adds each signed-in person to the stream and removes them after their last sign-out. `false` turns that off. Any other value fails with `ssf.addSubjects must be true or false`. The flag stays on `Config` and is not stored inside the `ssf` object. A refusal is reported once and does not fail the sign-in. When a PEP wants policy events, the receiver also adds the application itself and never removes it.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Embedded PEP
 
 Ask iya-sts whether a signed-in person may act on a resource. **[docs/remote-pep.md](docs/remote-pep.md)** is the full guide. [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206). The engine is [`iya-pep-csharp`](https://github.com/rcbj/iya-pep-csharp) at the commit in `iya-pep.commit`, built in with `-p:IyaPep=true`, namespace `IyaSec.IyaPep`. Thumbprints are `SigningKey.PemThumbprint`.

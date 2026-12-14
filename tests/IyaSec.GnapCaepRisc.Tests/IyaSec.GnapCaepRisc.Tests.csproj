@@ -32,6 +32,7 @@
 
   <ItemGroup>
     <Content Include="authzen_cases.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="vectors\**\*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

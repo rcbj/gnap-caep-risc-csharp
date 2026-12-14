@@ -130,7 +130,7 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## Credentials
 
-The application's own credentials (the client instance key and the GNAP tokens), the install-time admin secret, the trust material and the development/product differences are in the README's [Credentials](../README.md#credentials). The PEP's are these:
+The application's own credentials are in the README: the client instance key and the key proofs it signs in [Signed by the library](algorithms.md#signed-by-the-library), the install script, its admin calls and the development/product differences in [Demo](../README.md#demo), and the trust material in [The iya-sts TLS listener CA trust chain](../README.md#the-iya-sts-tls-listener-ca-trust-chain). The PEP's are these:
 
 - **Identity.** The PEP is a service account of its own (step 2): no password (`credential: none`), in `remote-peps`, bound to one application. It is never a person, and never the application.
 - **The PEP key** (`pep.assertionKey`, relative to the configuration's directory):

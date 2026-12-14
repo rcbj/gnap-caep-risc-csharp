@@ -15,13 +15,9 @@ public sealed class VerifiedJws
 
 public static class JwsVerify
 {
+    /// <summary>The algorithms this client verifies and the JWK kty each needs (<see cref="SignatureAlgorithms.Jws"/>).</summary>
     static readonly (string Alg, string Kty)[] Algs =
-    {
-        ("RS256", "RSA"), ("RS384", "RSA"), ("RS512", "RSA"),
-        ("PS256", "RSA"), ("PS384", "RSA"), ("PS512", "RSA"),
-        ("ES256", "EC"), ("ES384", "EC"), ("ES512", "EC"),
-        ("EdDSA", "OKP"), ("Ed25519", "OKP")
-    };
+        SignatureAlgorithms.Jws.Select(alg => (alg, SignatureAlgorithms.JwsKeyType(alg))).ToArray();
     static readonly Regex B64 = new(@"^[A-Za-z0-9_-]*$", RegexOptions.Compiled);
 
     public static VerifiedJws Compact(string token, IReadOnlyList<JsonObject> keys)
