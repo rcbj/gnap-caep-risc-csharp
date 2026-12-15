@@ -23,6 +23,24 @@ public sealed class SsfRequest
     public string Body { get; init; }
 }
 
+/// <summary>
+/// A 401 from the transmitter, handed to <see cref="ReceiverOpt.OnUnauthorized"/>. The access token
+/// the call carried is no longer accepted (revoked, expired, or its grant finalized): drop it, and let
+/// the next call's <see cref="ReceiverOpt.Headers"/> carry a new one.
+/// </summary>
+public sealed class SsfUnauthorized
+{
+    public int Status { get; init; }
+    public string Method { get; init; }
+    public string Url { get; init; }
+    /// <summary>The Authorization header the refused call carried, so the application drops only that token.</summary>
+    public string Authorization { get; init; }
+
+    /// <summary>Whether the refused call carried this grant's access token (<c>Authorization: GNAP &lt;token&gt;</c>).</summary>
+    public bool Carried(Grant grant)
+        => grant != null && !string.IsNullOrEmpty(grant.AccessToken) && Authorization == "GNAP " + grant.AccessToken;
+}
+
 public sealed class SignalEvent
 {
     public string Type { get; set; }
@@ -45,6 +63,13 @@ public sealed class ReceiverOpt
     public int PollIntervalMs { get; init; }
     public int MaxEvents { get; init; }
     public ISignalsLog Log { get; init; }
+    /// <summary>
+    /// Called when the transmitter answers 401 to any of the receiver's calls. The application drops
+    /// the token named in <see cref="SsfUnauthorized.Authorization"/>; the poll then fails as before,
+    /// and the next poll comes after the normal interval rather than the back-off, so it carries the
+    /// new token. An exception it throws is logged.
+    /// </summary>
+    public Action<SsfUnauthorized> OnUnauthorized { get; init; }
 }
 
 public sealed class SignalsReceiver
@@ -57,6 +82,9 @@ public sealed class SignalsReceiver
     readonly string transmitter;
     readonly TlsOpt tls;
     readonly Func<SsfRequest, Dictionary<string, string>> headers;
+    readonly Action<SsfUnauthorized> onUnauthorized;
+    // Set when a call's 401 was handed to onUnauthorized; the loop reads and clears it.
+    int unauthorizedTold;
     readonly List<string> events;
     readonly List<string> endOn;
     readonly string description;
@@ -113,6 +141,7 @@ public sealed class SignalsReceiver
         this.transmitter = transmitter.TrimEnd('/');
         tls = opt.Tls;
         headers = opt.Headers;
+        onUnauthorized = opt.OnUnauthorized;
         events = opt.EventsRequested == null ? Events.DefaultRequested.ToList() : opt.EventsRequested.ToList();
         endOn = opt.EndOn == null ? Events.DefaultEnding.ToList() : opt.EndOn.ToList();
         description = opt.Description ?? "";
@@ -292,6 +321,7 @@ public sealed class SignalsReceiver
                     entered.Set();
                 }
                 var delay = interval;
+                Interlocked.Exchange(ref unauthorizedTold, 0);
                 try
                 {
                     if (PollOnce()) delay = 0;
@@ -299,8 +329,13 @@ public sealed class SignalsReceiver
                 catch (Exception err)
                 {
                     log.Warn("ssf: poll failed: " + err.Message);
-                    delay = interval * 4;
-                    if (delay > 60000) delay = 60000;
+                    // A 401 the application was told about: its next token is ready, so the next poll
+                    // comes after the normal interval instead of the back-off.
+                    if (Interlocked.Exchange(ref unauthorizedTold, 0) == 0)
+                    {
+                        delay = interval * 4;
+                        if (delay > 60000) delay = 60000;
+                    }
                 }
                 if (first)
                 {
@@ -338,6 +373,24 @@ public sealed class SignalsReceiver
         }
         if (text != null && !sent.ContainsKey("content-type")) sent["content-type"] = "application/json";
         var answer = Http.Send(rawUrl, method, sent, text, tls, "ssf");
+        if (answer.Status == 401 && onUnauthorized != null)
+        {
+            try
+            {
+                onUnauthorized(new SsfUnauthorized
+                {
+                    Status = answer.Status,
+                    Method = method,
+                    Url = rawUrl,
+                    Authorization = sent.TryGetValue("authorization", out var used) ? used : null
+                });
+                Interlocked.Exchange(ref unauthorizedTold, 1);
+            }
+            catch (Exception err)
+            {
+                log.Error("ssf: OnUnauthorized threw: " + err.Message);
+            }
+        }
         return (answer.Status, answer.Body);
     }
 
@@ -457,7 +510,7 @@ public sealed class SignalsReceiver
                 foreach (var pair in pendingErrs)
                     if (!errs.ContainsKey(pair.Key)) errs[pair.Key] = pair.Value;
             }
-            throw new GnapException("ssf", "the poll answered " + status + ": " + Clip(raw, 300));
+            throw new GnapException("ssf", "the poll answered " + status + ": " + Clip(raw, 300), context: status);
         }
         JsonObject envelope;
         try { envelope = string.IsNullOrEmpty(raw) ? new JsonObject() : JsonUtil.Obj(JsonUtil.Parse(raw)); }
