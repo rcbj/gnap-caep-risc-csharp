@@ -57,6 +57,10 @@ static (string Url, bool Given) PublicUrl(string[] argv)
 
 sealed class DemoApp
 {
+    // Browsers do not separate cookies by port, so two demos on one host overwrite each other's
+    // cookies unless their names differ: these are this repository's own.
+    public const string SessionCookie = "gnap_caep_risc_csharp_sid";
+    public const string PendingCookie = "gnap_caep_risc_csharp_pending";
     public string ConfigPath { get; }
     readonly string publicDir;
     readonly string publicUrl;
@@ -293,14 +297,14 @@ sealed class DemoApp
         var pending = Seal(new JsonObject { ["ids"] = new JsonArray(started.Pending.Id) });
         var secure = current.Config.FinishUri.StartsWith("https:") ? "; Secure" : "";
         ctx.Response.Headers.Location = started.RedirectUrl;
-        ctx.Response.Headers.Append("set-cookie", "gpending=" + pending + "; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax" + secure);
+        ctx.Response.Headers.Append("set-cookie", PendingCookie + "=" + pending + "; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax" + secure);
         ctx.Response.Headers.CacheControl = "no-store";
         ctx.Response.StatusCode = 302;
     }
 
     public async Task Callback(HttpContext ctx)
     {
-        var pending = Unseal(Cookie(ctx, "gpending"));
+        var pending = Unseal(Cookie(ctx, PendingCookie));
         var ids = new List<string>();
         if (pending?["ids"] is JsonArray list)
             foreach (var item in list)
@@ -308,7 +312,7 @@ sealed class DemoApp
         var flat = new Dictionary<string, string>();
         foreach (var pair in ctx.Request.Query)
             if (pair.Value.Count > 0) flat[pair.Key] = pair.Value[0];
-        var clear = "gpending=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax";
+        var clear = PendingCookie + "=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax";
         GnapClient current;
         try { current = Client(); }
         catch (Exception err)
@@ -340,7 +344,7 @@ sealed class DemoApp
         lock (gate) sessions[local] = (grant.Subject, grant);
         ctx.Response.Headers.Location = "/";
         ctx.Response.Headers.CacheControl = "no-store";
-        ctx.Response.Headers.Append("set-cookie", "gsid=" + Seal(new JsonObject { ["id"] = local }) + "; Path=/; HttpOnly; SameSite=Lax" + SecureAttribute());
+        ctx.Response.Headers.Append("set-cookie", SessionCookie + "=" + Seal(new JsonObject { ["id"] = local }) + "; Path=/; HttpOnly; SameSite=Lax" + SecureAttribute());
         if (!string.IsNullOrEmpty(extra)) ctx.Response.Headers.Append("set-cookie", extra);
         ctx.Response.StatusCode = 303;
         await Task.CompletedTask;
@@ -348,7 +352,7 @@ sealed class DemoApp
 
     public async Task Logout(HttpContext ctx)
     {
-        var opened = Unseal(Cookie(ctx, "gsid"));
+        var opened = Unseal(Cookie(ctx, SessionCookie));
         if (opened != null && opened["id"]?.GetValue<string>() is string id)
         {
             (Person Person, Grant Grant) session = default;
@@ -373,7 +377,7 @@ sealed class DemoApp
         }
         ctx.Response.Headers.Location = "/";
         ctx.Response.Headers.CacheControl = "no-store";
-        ctx.Response.Headers.Append("set-cookie", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+        ctx.Response.Headers.Append("set-cookie", SessionCookie + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
         ctx.Response.StatusCode = 303;
         await Task.CompletedTask;
     }
@@ -466,6 +470,19 @@ sealed class DemoApp
         }
     }
 
+    // The transmitter answered 401 (the token was revoked, expired, or its grant finalized): drop the
+    // cached grant, if it is still the one that call carried, so the next call's AppGrant() requests a
+    // new one. A grant already replaced by a concurrent call is kept.
+    void DropAppGrant(SsfUnauthorized refused)
+    {
+        lock (appGrantGate)
+        {
+            if (!refused.Carried(appGrant)) return;
+            appGrant = null;
+        }
+        Console.WriteLine("ssf: the transmitter answered 401; the application's grant was dropped, and the next poll requests a new one");
+    }
+
     // The rights the receiver's calls need: the stream and its subjects.
     static List<JsonNode> SsfRights() => new() { "ssf.read", "ssf.manage" };
 
@@ -505,6 +522,7 @@ sealed class DemoApp
             {
                 Tls = current.Tls(),
                 PollIntervalMs = interval,
+                OnUnauthorized = DropAppGrant,
                 Headers = request =>
                 {
                     try { return Client().AuthorizationHeaders(AppGrant(), request.Method, request.Url, request.Body); }
@@ -538,7 +556,7 @@ sealed class DemoApp
 
     (Person Person, Grant Grant) Session(HttpContext ctx)
     {
-        var opened = Unseal(Cookie(ctx, "gsid"));
+        var opened = Unseal(Cookie(ctx, SessionCookie));
         if (opened?["id"]?.GetValue<string>() is not string id) return default;
         lock (gate) return sessions.TryGetValue(id, out var record) ? record : default;
     }

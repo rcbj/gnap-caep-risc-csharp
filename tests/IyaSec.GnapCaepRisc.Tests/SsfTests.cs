@@ -119,6 +119,86 @@ public partial class SsfTests
         state.Stop();
     }
 
+    [Fact]
+    public void A401IsReportedAndTheNextPollCarriesANewGrant()
+    {
+        var state = TxState.Start();
+        // The application's own cached grant, as the demo keeps it: requested when missing, dropped on a 401.
+        var gate = new object();
+        Grant cached = null;
+        var requested = 0;
+        var told = new List<SsfUnauthorized>();
+        Grant Current()
+        {
+            lock (gate)
+            {
+                if (cached == null)
+                {
+                    requested++;
+                    cached = new Grant { AccessToken = requested == 1 ? "app-token" : "app-token-" + requested };
+                }
+                return cached;
+            }
+        }
+        var seen = new List<SignalEvent>();
+        var receiver = new SignalsReceiver(state.Base, (_, _) => { }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP " + Current().AccessToken },
+            OnUnauthorized = refused =>
+            {
+                lock (gate)
+                {
+                    told.Add(refused);
+                    if (refused.Carried(cached)) cached = null;
+                }
+            },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.On("*", seen.Add);
+        receiver.Start();
+        receiver.Stop();
+        Assert.Equal(1, requested);
+        // The session is revoked: iya-sts no longer accepts the grant's token.
+        state.Accepted = "GNAP app-token-2";
+        var err = Assert.Throws<GnapException>(() => receiver.PollOnce());
+        Assert.Equal("ssf", err.Code);
+        Assert.Equal(401, err.Context);
+        var refused = Assert.Single(told);
+        Assert.Equal(401, refused.Status);
+        Assert.Equal("POST", refused.Method);
+        Assert.Contains("/ssf/poll/", refused.Url);
+        Assert.Equal("GNAP app-token", refused.Authorization);
+        // The next poll requests a new grant, carries its token and is answered.
+        var jti = state.Deliver(Events.CredentialChange, new JsonObject { ["format"] = "iss_sub", ["sub"] = "urn:uuid:bob" }, null, Private);
+        receiver.PollOnce();
+        Assert.Equal(2, requested);
+        Assert.Equal("GNAP app-token-2", state.Authorization);
+        Assert.Equal(jti, Assert.Single(seen).Jti);
+        Assert.Equal(1, state.Unauthorized);
+        // A stale 401 (a token already replaced) leaves the new grant alone.
+        Assert.False(refused.Carried(cached));
+        state.Stop();
+    }
+
+    [Fact]
+    public void A401WithoutACallbackStillFailsThePoll()
+    {
+        var state = TxState.Start();
+        var receiver = new SignalsReceiver(state.Base, (_, _) => { }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        state.Accepted = "GNAP other";
+        var err = Assert.Throws<GnapException>(() => receiver.PollOnce());
+        Assert.Contains("401", err.Message);
+        state.Stop();
+    }
+
     static string Sign(JsonObject header, JsonObject payload, RSA key) => TestCrypto.SignJws(header, payload, key);
 
     sealed class TxItem
@@ -132,6 +212,9 @@ public partial class SsfTests
         public string Base;
         public int Streams;
         public string Authorization = "";
+        // The token the stub accepts; a test changes it to revoke the one in use.
+        public string Accepted = "GNAP app-token";
+        public int Unauthorized;
         public List<string> Acked = new();
         public Dictionary<string, Dictionary<string, string>> Errs = new();
         readonly List<TxItem> queue = new();
@@ -184,9 +267,11 @@ public partial class SsfTests
             var raw = await new StreamReader(ctx.Request.Body).ReadToEndAsync();
             var path = ctx.Request.Path.Value ?? "/";
             var auth = ctx.Request.Headers.Authorization.ToString();
-            lock (gate) Authorization = auth;
-            if (auth != "GNAP app-token" && path != "/.well-known/ssf-configuration" && !path.StartsWith("/jwks"))
+            string accepted;
+            lock (gate) { Authorization = auth; accepted = Accepted; }
+            if (auth != accepted && path != "/.well-known/ssf-configuration" && !path.StartsWith("/jwks"))
             {
+                lock (gate) Unauthorized++;
                 await Json(ctx, 401, new JsonObject { ["error"] = "invalid_token" });
                 return;
             }
