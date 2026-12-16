@@ -440,6 +440,108 @@ def _errors(body):
     return [str(item) for item in raw]
 
 
+TRANSACTION_HEADER = "Iya-Transaction-ID"
+TRANSACTION_REQUIRED = (
+    "iya-sts refused {what} with transaction_required: the realm's transactions.enforce is on (the default "
+    "in product mode) and this iya-sts would not issue this script a transaction identifier. Either run an "
+    "iya-sts that includes rcbj/iya-sts#2761, which lets a client-credentials token create one, or set the "
+    "realm's transactions.enforce to warn: POST /admin-api/config/set "
+    "{{\"key\":\"transactions.enforce\",\"value\":\"warn\"}}."
+)
+
+
+def marked_operations(index_body):
+    """(METHOD, /admin-api/path) -> operationId, for every operation GET /admin-api marks with a transaction."""
+    marked = {}
+    rows = index_body.get("operations") if isinstance(index_body, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get("transaction"):
+            continue
+        method, path, operation = row.get("method"), row.get("path"), row.get("operationId")
+        if isinstance(method, str) and isinstance(path, str) and isinstance(operation, str) and operation:
+            marked[(method.upper(), path)] = operation
+    return marked
+
+
+def admin_api(base, mint):
+    """The script's one door to /admin-api: api(path, body=None, method="POST", security=False).
+
+    mint(scope) answers an access token; admin:read admin:write is minted at once, and
+    admin:read admin:security on the first call that asks for it. An operation the index
+    (GET /admin-api, read once) marks with a transaction gets a fresh Iya-Transaction-ID,
+    created with POST /admin-api/transactions and the same token that makes the call: iya-sts
+    binds a program's identifier to that token, and each one is good for one call. When the
+    index cannot be read, or the create is refused (an older iya-sts answers 403
+    transaction_forbidden), the call goes without the header, which runs under
+    transactions.enforce warn or off. The identifier and its status handle are secrets and
+    are never printed.
+    """
+    tokens = {"admin:read admin:write": mint("admin:read admin:write")}
+    marked = []
+    noted = set()
+
+    def token_for(scope):
+        if scope not in tokens:
+            tokens[scope] = mint(scope)
+        return tokens[scope]
+
+    def headers_of(used):
+        return {"accept": "application/json", "authorization": f"Bearer {used}"}
+
+    def note(why):
+        if why not in noted:
+            noted.add(why)
+            print(f"  (no transaction identifier: {why}; calling without one)")
+
+    def operation_of(method, path):
+        if not marked:
+            try:
+                index = _json(f"{base}/admin-api", "GET", headers_of(tokens["admin:read admin:write"]))
+                found = marked_operations(index["body"]) if index["status"] == 200 else None
+            except RuntimeError:
+                found = None
+            marked.append(found)
+        if marked[0] is None:
+            return None
+        return marked[0].get((method.upper(), "/admin-api" + path.split("?", 1)[0]))
+
+    def transaction_id(used, operation):
+        headers = dict(headers_of(used), **{"content-type": "application/json"})
+        try:
+            made = _json(f"{base}/admin-api/transactions", "POST", headers,
+                         json.dumps({"operation": operation, "type": "api"}))
+        except RuntimeError:
+            # 401/403: an iya-sts before rcbj/iya-sts#2761 answers transaction_forbidden here.
+            note("this iya-sts refused to create one for this script")
+            return None
+        identifier = made["body"].get("transactionId")
+        if made["status"] not in (200, 201) or not isinstance(identifier, str) or not identifier:
+            note(f"creating one answered {made['status']}")
+            return None
+        return identifier
+
+    def api(path, body=None, method="POST", security=False):
+        used = token_for("admin:read admin:security" if security else "admin:read admin:write")
+        headers = headers_of(used)
+        payload = None
+        if body is not None:
+            headers["content-type"] = "application/json"
+            payload = json.dumps(body)
+        operation = operation_of(method, path)
+        if operation:
+            identifier = transaction_id(used, operation)
+            if identifier:
+                headers[TRANSACTION_HEADER] = identifier
+        elif not marked or marked[0] is None:
+            note("the operation index GET /admin-api could not be read")
+        answered = _json(f"{base}/admin-api{path}", method, headers, payload)
+        if answered["status"] == 400 and answered["body"].get("error") == "transaction_required":
+            raise RuntimeError(TRANSACTION_REQUIRED.format(what=f"{method} /admin-api{path.split('?', 1)[0]}"))
+        return answered
+
+    return api
+
+
 def mint_admin_token(base, secret, scope="admin:read admin:write"):
     form = f"grant_type=client_credentials&scope={quote(scope)}&resource={quote(base + '/admin-api', safe='')}"
     basic = base64.b64encode(f"sts-api-client:{secret}".encode()).decode()
@@ -899,21 +1001,7 @@ def main(argv=None):
     secret = os.environ.get("ADMIN_API_CLIENT_SECRET") or os.environ.get("STS_ADMIN_API_CLIENT_SECRET") or ""
     if not secret:
         raise RuntimeError("neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.")
-    token = mint_admin_token(base, secret)
-    security_token = []
-
-    def api(path, body=None, method="POST", security=False):
-        used = token
-        if security:
-            if not security_token:
-                security_token.append(mint_admin_token(base, secret, "admin:read admin:security"))
-            used = security_token[0]
-        headers = {"accept": "application/json", "authorization": f"Bearer {used}"}
-        payload = None
-        if body is not None:
-            headers["content-type"] = "application/json"
-            payload = json.dumps(body)
-        return _json(f"{base}/admin-api{path}", method, headers, payload)
+    api = admin_api(base, lambda scope: mint_admin_token(base, secret, scope))
 
     plan = plan_for(files, base, args["test_user"], key_json)
     create = next(call for call in plan if call["when"] == "create")

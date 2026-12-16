@@ -115,6 +115,11 @@ sealed class Browser
         lock (cookies) return string.Join("; ", cookies.Select(entry => entry.Key + "=" + entry.Value));
     }
 
+    public bool Has(string name)
+    {
+        lock (cookies) return cookies.ContainsKey(name);
+    }
+
     public void Take(HttpResponseMessage response)
     {
         if (!response.Headers.TryGetValues("Set-Cookie", out var values)) return;
@@ -210,10 +215,14 @@ sealed class DemoProcess : IDisposable
     {
         var login = await Send("GET", "/login", browser);
         Assert.Equal(302, login.Status);
+        // Names of this repository's own, so another demo on the same host does not overwrite them.
+        Assert.True(browser.Has("gnap_caep_risc_csharp_pending"), "the sign-in in flight is under gnap_caep_risc_csharp_pending");
         var nonce = Uri.UnescapeDataString(new Uri(login.Location).AbsolutePath.Split('/').Last());
         var hash = Proofs.InteractionHash(nonce, "server-nonce", interactRef, ClientTests.GrantEndpoint());
         var back = await Send("GET", "/callback?hash=" + Uri.EscapeDataString(hash) + "&interact_ref=" + Uri.EscapeDataString(interactRef), browser);
         Assert.True(back.Status == 303, "the callback answered " + back.Status + ": " + back.Body);
+        Assert.True(browser.Has("gnap_caep_risc_csharp_sid"), "the session is under gnap_caep_risc_csharp_sid");
+        Assert.False(browser.Has("gsid") || browser.Has("gpending"), "no generic cookie name is set");
     }
 
     public async Task<bool> SignedIn(Browser browser)
