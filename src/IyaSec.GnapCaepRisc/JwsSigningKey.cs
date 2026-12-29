@@ -34,8 +34,9 @@ namespace IyaSec.Gnap;
 /// and ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (-03 names).
 /// The formats are those <see cref="SignatureAlgorithms"/> verifies. An EC key's curve is read
 /// from its OID, never from its size: brainpool and other curves are refused, and X25519/X448
-/// (key agreement) keys are refused as signing keys. RSA and NIST-curve ECDSA use the platform;
-/// everything else uses BouncyCastle.Cryptography. Loading problems throw
+/// (key agreement) keys are refused as signing keys. RSA and NIST-curve ECDSA are signed by
+/// Microsoft.IdentityModel (<see cref="JoseProviders.SignStandard"/>, the Standard rows of
+/// <see cref="AlgorithmTable"/>); everything else by this file over BouncyCastle.Cryptography. Loading problems throw
 /// <see cref="ArgumentException"/> with a message fit for a configuration error.
 /// This file is the same in the four C# libraries.
 /// </summary>
@@ -688,8 +689,10 @@ public sealed class JwsSigningKey
     {
         if (!Algorithms.Contains(alg))
             throw new ArgumentException("the " + Describe() + " does not sign " + alg + "; it signs " + string.Join(", ", Algorithms));
+        // RS*, PS* and ES* are Standard rows of AlgorithmTable: Microsoft.IdentityModel signs them
+        // (JoseProviders.SignStandard). The rest is this file's own code.
         if (rsa != null)
-            return rsa.SignData(data, Sha(alg), alg.StartsWith("PS", StringComparison.Ordinal) ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1);
+            return JoseProviders.SignStandard(alg, rsa, data) ?? throw new ArgumentException(alg + " has no provider for an RSA key");
         if (k1 != null)
         {
             var signer = new ECDsaSigner(new HMacDsaKCalculator(new Sha256Digest()));
@@ -712,7 +715,7 @@ public sealed class JwsSigningKey
             };
             return mlSig.Concat(trad).ToArray();
         }
-        if (ec != null) return ec.SignData(data, Sha(alg), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        if (ec != null) return JoseProviders.SignStandard(alg, ec, data) ?? throw new ArgumentException(alg + " has no provider for an EC key");
         if (ed25519 != null) return Ed25519Sign(data);
         if (ed448 != null) return Ed448Sign(data);
         if (mldsa != null) return MlDsaSign(data, null);
@@ -762,13 +765,6 @@ public sealed class JwsSigningKey
     // ------------------------------------------------------------------ helpers
 
     static int MlDsaPublicLength(string alg) => alg switch { "ML-DSA-44" => 1312, "ML-DSA-65" => 1952, _ => 2592 };
-
-    static HashAlgorithmName Sha(string alg) => alg[^3..] switch
-    {
-        "384" => HashAlgorithmName.SHA384,
-        "512" => HashAlgorithmName.SHA512,
-        _ => HashAlgorithmName.SHA256,
-    };
 
     static int FieldSize(string crv) => crv switch
     {

@@ -6,7 +6,7 @@
     <Nullable>disable</Nullable>
     <RootNamespace>IyaSec.Gnap</RootNamespace>
     <PackageId>IyaSec.GnapCaepRisc</PackageId>
-    <Version>0.1.3</Version>
+    <Version>0.2.0</Version>
     <Description>Server-side GNAP client with one CAEP and RISC poll receiver.</Description>
     <IsPackable>true</IsPackable>
     <Authors>Iya CyberSecurity Solutions, LLC</Authors>
@@ -19,17 +19,25 @@
     <PackageTags>gnap;caep;risc;ssf;oauth</PackageTags>
   </PropertyGroup>
 
+  <!-- The tests reach the provider internals (AlgorithmTable, JoseProviders). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="IyaSec.GnapCaepRisc.Tests" />
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
   <!--
-    BouncyCastle (MIT) verifies Ed25519, Ed448, secp256k1, ML-DSA (with a context string) and
-    SLH-DSA: .NET 10 has no EdDSA at all, and its MLDsa/SlhDsa need OpenSSL 3.5 or a recent
-    Windows build (SlhDsa is still [Experimental]). RSA and NIST-curve ECDSA stay on the platform.
+    Microsoft.IdentityModel.JsonWebTokens parses and verifies every JWS, and signs and verifies
+    RS*, PS* and ES256/384/512 (AlgorithmTable). BouncyCastle (MIT) does Ed25519, Ed448,
+    secp256k1, ML-DSA (with a context string) and SLH-DSA, plugged into it: .NET 10 has no EdDSA
+    at all, and its MLDsa/SlhDsa need OpenSSL 3.5 or a recent Windows build (SlhDsa is still
+    [Experimental]).
   -->
   <ItemGroup>
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.26.0" />
   </ItemGroup>
 
   <!--
