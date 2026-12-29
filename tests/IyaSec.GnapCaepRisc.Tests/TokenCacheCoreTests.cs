@@ -149,4 +149,51 @@ public class TokenCacheCoreTests
         Assert.True(locked || !locked);
         Assert.Equal(32, new MemoryCacheKeyProvider(lockMemory: true).Current().Key.Length);
     }
+
+    [Fact]
+    public void OpeningTellsAMissingKeyFromAnEntryThatDoesNotAuthenticate()
+    {
+        var rotated = new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) });
+        var behind = new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) });
+        var entry = TokenCacheEnvelope.Seal(rotated, "ns", "slot", Encoding.UTF8.GetBytes("secret"));
+        Assert.Equal(TokenCacheOpen.NoKey, TokenCacheEnvelope.TryOpen(behind, "ns", "slot", entry, out _));
+        var failing = new DelegateCacheKeyProvider(rotated.Current, _ => throw new InvalidOperationException("down"), rotated.IndexKey);
+        Assert.Equal(TokenCacheOpen.NoKey, TokenCacheEnvelope.TryOpen(failing, "ns", "slot", entry, out _));
+        Assert.Equal(TokenCacheOpen.Invalid, TokenCacheEnvelope.TryOpen(rotated, "ns", "another-slot", entry, out _));
+        Assert.Equal(TokenCacheOpen.Invalid, TokenCacheEnvelope.TryOpen(rotated, "ns", "slot", "{\"sub\":\"plain\"}", out _));
+        Assert.Equal(TokenCacheOpen.Opened, TokenCacheEnvelope.TryOpen(rotated, "ns", "slot", entry, out var plain));
+        Assert.Equal("secret", Encoding.UTF8.GetString(plain!));
+        Assert.Null(TokenCacheEnvelope.Open(failing, "ns", "slot", entry));
+    }
+
+    [Fact]
+    public void TheMemoryStoreDropsTheOldestInsertedEntryFirstAndKeepsWhatItIsTold()
+    {
+        var dropped = new List<string>();
+        var store = new MemoryTokenCacheStore(3) { Evicted = (slot, _) => dropped.Add(slot), Keep = slot => slot.StartsWith("idx.", StringComparison.Ordinal) };
+        for (var i = 0; i < 3; i++) store.Set("s" + i, "v");
+        store.Set("s0", "updated");
+        store.Set("idx.a", "kept");
+        store.Set("s3", "v");
+        Assert.Equal(new[] { "s0" }, dropped);
+        Assert.Equal("kept", store.Get("idx.a"));
+        store.Remove("s1");
+        store.Set("s4", "v");
+        Assert.Equal(new[] { "s0" }, dropped);
+        store.Set("s5", "v");
+        Assert.Equal(new[] { "s0", "s2" }, dropped);
+        Assert.Equal(4, store.Count);
+        // Many inserts and removals: the stale order entries are swept, and
+        // the order of what is live still holds.
+        var churn = new MemoryTokenCacheStore(10);
+        for (var i = 0; i < 20_000; i++)
+        {
+            churn.Set("x" + i, "v");
+            churn.Remove("x" + i);
+        }
+        for (var i = 0; i < 11; i++) churn.Set("y" + i, "v");
+        Assert.Equal(10, churn.Count);
+        Assert.Null(churn.Get("y0"));
+        Assert.NotNull(churn.Get("y1"));
+    }
 }

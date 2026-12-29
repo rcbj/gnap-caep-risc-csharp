@@ -30,8 +30,8 @@ public partial class ClientTests
             Assert.DoesNotContain(result.Pending.Id, slot);
             var held = entry.Value!.ToString()!;
             Assert.DoesNotContain(result.Pending.Continuation.AccessToken, held);
-            Assert.DoesNotContain(result.Pending.ClientNonce, held);
-            Assert.DoesNotContain(result.Pending.ServerNonce, held);
+            Assert.DoesNotContain(request["interact"]["finish"]["nonce"].GetValue<string>(), held);
+            Assert.DoesNotContain("server-nonce", held);
             Assert.Contains("\"v\":1", held);
         }
         var digest = FinishHash(request["interact"]["finish"]["nonce"].GetValue<string>(), "ref-1");
@@ -41,12 +41,41 @@ public partial class ClientTests
     }
 
     [Fact]
-    public void Concurrency_callers_with_one_grant_rotate_it_once()
+    public void TheIdAGrantInProgressIsKeptUnderIsNotItsNonce()
     {
         As.Reset();
         var gnap = ClientFor("httpsig");
+        var (result, request) = Started(gnap);
+        var nonce = request["interact"]["finish"]["nonce"].GetValue<string>();
+        var pending = result.Pending;
+        Assert.NotEqual(nonce, pending.Id);
+        Assert.DoesNotContain(nonce, pending.Id);
+        Assert.Equal(43, pending.Id.Length);
+        // No public property and no ToString carries a nonce.
+        foreach (var property in typeof(Pending).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            var value = Convert.ToString(property.GetValue(pending)) ?? "";
+            Assert.DoesNotContain(nonce, value);
+            Assert.DoesNotContain("server-nonce", value);
+        }
+        Assert.DoesNotContain(nonce, pending.ToString());
+        Assert.DoesNotContain(nonce, result.ToString() ?? "");
+        Assert.DoesNotContain(typeof(Pending).GetProperties(BindingFlags.Public | BindingFlags.Instance), p => p.Name.Contains("Nonce"));
+        // The id is taken back unchanged.
+        var digest = FinishHash(nonce, "ref-id");
+        var done = gnap.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest, ["interact_ref"] = "ref-id" }, new[] { pending.Id });
+        Assert.Equal("access-1", done.Grant.AccessToken);
+    }
+
+    [Fact]
+    public void Concurrency_callers_with_one_grant_rotate_it_once()
+    {
+        As.Reset();
         for (var round = 0; round < 5; round++)
         {
+            // A client per round: the stub issues every grant the same manage
+            // token, and one client rotates a manage token only once.
+            var gnap = ClientFor("httpsig");
             var (result, request) = Started(gnap);
             var digest = FinishHash(request["interact"]["finish"]["nonce"].GetValue<string>(), "ref-" + round);
             var done = gnap.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest, ["interact_ref"] = "ref-" + round }, new[] { result.Pending.Id });
@@ -72,6 +101,72 @@ public partial class ClientTests
     }
 
     [Fact]
+    public void Concurrency_a_grant_rebuilt_by_the_application_is_still_rotated_once()
+    {
+        As.Reset();
+        var gnap = ClientFor("httpsig");
+        var (result, request) = Started(gnap);
+        var digest = FinishHash(request["interact"]["finish"]["nonce"].GetValue<string>(), "ref-rebuilt");
+        var done = gnap.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest, ["interact_ref"] = "ref-rebuilt" }, new[] { result.Pending.Id });
+        As.ClearSeen();
+        const int Callers = 8;
+        var got = new Grant[Callers];
+        using var barrier = new Barrier(Callers);
+        // Each caller rebuilds the grant from what the application stored,
+        // as a web farm or a session store does: no two hold the same object.
+        var threads = Enumerable.Range(0, Callers).Select(k => new Thread(() =>
+        {
+            var copy = new Grant
+            {
+                AccessToken = done.Grant.AccessToken, Bearer = done.Grant.Bearer, Access = done.Grant.Access,
+                ExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10000,
+                Manage = new Continuation { Uri = done.Grant.Manage.Uri, AccessToken = done.Grant.Manage.AccessToken },
+                InstanceId = done.Grant.InstanceId, Subject = done.Grant.Subject, GrantId = done.Grant.GrantId,
+            };
+            barrier.SignalAndWait();
+            got[k] = gnap.EnsureFresh(copy);
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
+        Assert.Single(As.Seen, call => call.Url == "/token/grant-9" && call.Method == "POST");
+        Assert.All(got, g => Assert.Same(got[0], g));
+        Assert.Equal("access-2", got[0].AccessToken);
+    }
+
+    [Fact]
+    public void Concurrency_a_push_finish_presented_at_once_is_claimed_once()
+    {
+        As.Reset();
+        var gnap = ClientFor("httpsig");
+        // Other grants in progress, as a push finish has to look through them.
+        for (var i = 0; i < 20; i++) Started(gnap);
+        var (_, request) = Started(gnap);
+        var digest = FinishHash(request["interact"]["finish"]["nonce"].GetValue<string>(), "ref-push");
+        const int Callers = 8;
+        var wins = 0;
+        var refused = 0;
+        using var barrier = new Barrier(Callers);
+        var threads = Enumerable.Range(0, Callers).Select(k => new Thread(() =>
+        {
+            barrier.SignalAndWait();
+            try
+            {
+                gnap.FinishPush(new JsonObject { ["hash"] = digest, ["interact_ref"] = "ref-push" });
+                Interlocked.Increment(ref wins);
+            }
+            catch (GnapException)
+            {
+                Interlocked.Increment(ref refused);
+            }
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        threads.ForEach(t => Assert.True(t.Join(TimeSpan.FromSeconds(30))));
+        Assert.Equal(1, wins);
+        Assert.Equal(Callers - 1, refused);
+        Assert.Equal(20, PendingOf(gnap).Count);
+    }
+
+    [Fact]
     public void NothingTheClientHoldsPrintsATokenOrANonce()
     {
         var grant = new Grant
@@ -83,7 +178,7 @@ public partial class ClientTests
         Assert.DoesNotContain("secret-value", grant.ToString());
         Assert.DoesNotContain("secret-value", grant.Manage.ToString());
         Assert.DoesNotContain("/continue/x", grant.Continuation.ToString());
-        var pending = new Pending { Id = "id-secret-value", ClientNonce = "cn-secret-value", ServerNonce = "sn-secret-value", Continuation = grant.Continuation };
+        var pending = new Pending { Id = "id-secret-value", Continuation = grant.Continuation };
         Assert.DoesNotContain("secret-value", pending.ToString());
     }
 

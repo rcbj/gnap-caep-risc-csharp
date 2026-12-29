@@ -179,6 +179,17 @@ public sealed class DelegateCacheKeyProvider : ICacheKeyProvider
     public override string ToString() => "DelegateCacheKeyProvider";
 }
 
+/// <summary>What <see cref="TokenCacheEnvelope.TryOpen"/> found.</summary>
+public enum TokenCacheOpen
+{
+    /// <summary>The entry opened.</summary>
+    Opened,
+    /// <summary>The entry names a key the provider does not hold, or the provider failed: keep it.</summary>
+    NoKey,
+    /// <summary>Not an envelope, or it does not authenticate under a key that is held: delete it.</summary>
+    Invalid,
+}
+
 /// <summary>
 /// The envelope every protected cache entry is: <c>{"v":1,"kid":…,"nonce":…,"ct":…}</c>, with
 /// AES-256-GCM (a fresh 12-byte random nonce per write, a 16-byte tag at the end of <c>ct</c>,
@@ -215,52 +226,72 @@ public static class TokenCacheEnvelope
     }
 
     /// <summary>
-    /// The plaintext of an entry, or null when it is not a version 1 envelope, names a key the
-    /// provider does not hold, or does not authenticate for this slot (a legacy plaintext entry
-    /// included). Never throws for a bad entry. The caller wipes what it gets.
+    /// The plaintext of an entry, or null when it does not open (see <see cref="TryOpen"/> for
+    /// why). Never throws for a bad entry. The caller wipes what it gets.
     /// </summary>
-    public static byte[]? Open(ICacheKeyProvider keys, string space, string slot, string? entry)
+    public static byte[]? Open(ICacheKeyProvider keys, string space, string slot, string? entry) =>
+        TryOpen(keys, space, slot, entry, out var plain) == TokenCacheOpen.Opened ? plain : null;
+
+    /// <summary>
+    /// Opens an entry. <see cref="TokenCacheOpen.Opened"/> gives the plaintext (the caller wipes
+    /// it). <see cref="TokenCacheOpen.NoKey"/>: the entry names a key this provider does not hold,
+    /// or the provider failed; the entry may be another process's, so it is kept.
+    /// <see cref="TokenCacheOpen.Invalid"/>: not a version 1 envelope (a legacy plaintext entry
+    /// included), or its tag does not authenticate under a key that IS held; it is deleted.
+    /// Never throws.
+    /// </summary>
+    public static TokenCacheOpen TryOpen(ICacheKeyProvider keys, string space, string slot, string? entry, out byte[]? plaintext)
     {
-        if (string.IsNullOrEmpty(entry) || entry[0] != '{') return null;
+        plaintext = null;
+        if (string.IsNullOrEmpty(entry) || entry[0] != '{') return TokenCacheOpen.Invalid;
+        string kid;
+        byte[]? nonce;
+        byte[]? sealedBytes;
         try
         {
             using var document = JsonDocument.Parse(entry);
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return null;
-            if (!root.TryGetProperty("v", out var v) || v.ValueKind != JsonValueKind.Number || v.GetInt32() != 1) return null;
-            if (!root.TryGetProperty("kid", out var kidElement) || kidElement.ValueKind != JsonValueKind.String) return null;
-            if (!root.TryGetProperty("nonce", out var nonceElement) || nonceElement.ValueKind != JsonValueKind.String) return null;
-            if (!root.TryGetProperty("ct", out var ctElement) || ctElement.ValueKind != JsonValueKind.String) return null;
-            var kid = kidElement.GetString()!;
-            var key = keys.ById(kid);
-            if (key == null || key.Length != 32) return null;
-            var nonce = FromBase64Url(nonceElement.GetString()!);
-            var sealedBytes = FromBase64Url(ctElement.GetString()!);
-            if (nonce == null || nonce.Length != 12 || sealedBytes == null || sealedBytes.Length < 16) return null;
-            var plaintext = new byte[sealedBytes.Length - 16];
-            try
-            {
-                using var gcm = new AesGcm(key, 16);
-                gcm.Decrypt(nonce, sealedBytes.AsSpan(0, plaintext.Length), sealedBytes.AsSpan(plaintext.Length), plaintext, Aad(space, slot, kid));
-                return plaintext;
-            }
-            catch (CryptographicException)
-            {
-                CryptographicOperations.ZeroMemory(plaintext);
-                return null;
-            }
+            if (root.ValueKind != JsonValueKind.Object) return TokenCacheOpen.Invalid;
+            if (!root.TryGetProperty("v", out var v) || v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out var version) || version != 1) return TokenCacheOpen.Invalid;
+            if (!root.TryGetProperty("kid", out var kidElement) || kidElement.ValueKind != JsonValueKind.String) return TokenCacheOpen.Invalid;
+            if (!root.TryGetProperty("nonce", out var nonceElement) || nonceElement.ValueKind != JsonValueKind.String) return TokenCacheOpen.Invalid;
+            if (!root.TryGetProperty("ct", out var ctElement) || ctElement.ValueKind != JsonValueKind.String) return TokenCacheOpen.Invalid;
+            kid = kidElement.GetString()!;
+            nonce = FromBase64Url(nonceElement.GetString()!);
+            sealedBytes = FromBase64Url(ctElement.GetString()!);
         }
         catch (JsonException)
         {
-            return null;
+            return TokenCacheOpen.Invalid;
         }
         catch (FormatException)
         {
-            return null;
+            return TokenCacheOpen.Invalid;
         }
-        catch (InvalidOperationException)
+        if (nonce == null || nonce.Length != 12 || sealedBytes == null || sealedBytes.Length < 16) return TokenCacheOpen.Invalid;
+        byte[]? key;
+        try
         {
-            return null;
+            key = keys.ById(kid);
+        }
+        catch (Exception)
+        {
+            // A KMS that is down is not a reason to sign anybody out.
+            return TokenCacheOpen.NoKey;
+        }
+        if (key == null || key.Length != 32) return TokenCacheOpen.NoKey;
+        var plain = new byte[sealedBytes.Length - 16];
+        try
+        {
+            using var gcm = new AesGcm(key, 16);
+            gcm.Decrypt(nonce, sealedBytes.AsSpan(0, plain.Length), sealedBytes.AsSpan(plain.Length), plain, Aad(space, slot, kid));
+            plaintext = plain;
+            return TokenCacheOpen.Opened;
+        }
+        catch (CryptographicException)
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            return TokenCacheOpen.Invalid;
         }
     }
 
@@ -419,9 +450,11 @@ public interface ITokenCacheStore
 }
 
 /// <summary>
-/// The library's in-memory <see cref="ITokenCacheStore"/>: bounded (oldest dropped first at the
-/// insert), with an atomic compare-and-set. Two protected stores built over one instance behave
-/// like two processes over one shared store, which is how the tests use it.
+/// The library's in-memory <see cref="ITokenCacheStore"/>: bounded (the oldest INSERTED entry is
+/// dropped first, at the insert, in constant time), with an atomic compare-and-set. Two protected
+/// stores built over one instance behave like two processes over one shared store, which is how
+/// the tests use it. <see cref="Evicted"/> is told of every entry the bound drops; an entry
+/// <see cref="Keep"/> names is never dropped and not counted.
 /// </summary>
 public sealed class MemoryTokenCacheStore : ITokenCacheStore
 {
@@ -438,14 +471,29 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
     }
 
     readonly ConcurrentDictionary<string, Cell> cells = new(StringComparer.Ordinal);
+    // Insertion order. An update keeps a cell's order, so each live cell has
+    // one entry here; a removed cell leaves a stale entry, skipped when it
+    // comes up and swept when they outnumber the live ones.
+    readonly ConcurrentQueue<(string Slot, long Order)> inserted = new();
+    readonly object sweep = new();
     readonly int max;
     long order;
+    int kept;
 
-    /// <summary>A store holding at most <paramref name="maxEntries"/> entries.</summary>
+    /// <summary>A store holding at most <paramref name="maxEntries"/> entries; 0 or less: unbounded.</summary>
     public MemoryTokenCacheStore(int maxEntries = 100_000)
     {
-        max = maxEntries <= 0 ? 100_000 : maxEntries;
+        max = maxEntries;
     }
+
+    /// <summary>Called with the slot and entry of every entry the bound drops (never for a removal).</summary>
+    public Action<string, string>? Evicted { get; set; }
+
+    /// <summary>
+    /// Names the slots the bound never drops and does not count (a protected store's indexes,
+    /// which must last as long as the sessions they list). Set before the first write.
+    /// </summary>
+    public Func<string, bool>? Keep { get; set; }
 
     /// <summary>The number of entries held.</summary>
     public int Count => cells.Count;
@@ -456,12 +504,27 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
     /// <inheritdoc />
     public void Set(string slot, string entry)
     {
-        cells[slot] = new Cell(entry, Interlocked.Increment(ref order));
-        Bound();
+        while (true)
+        {
+            if (cells.TryGetValue(slot, out var cell))
+            {
+                if (cells.TryUpdate(slot, new Cell(entry, cell.Order), cell)) return;
+                continue;
+            }
+            if (Insert(slot, entry)) return;
+        }
     }
 
     /// <inheritdoc />
-    public void Remove(string slot) => cells.TryRemove(slot, out _);
+    public void Remove(string slot)
+    {
+        if (cells.TryRemove(slot, out _)) Removed(slot);
+    }
+
+    void Removed(string slot)
+    {
+        if (Keep?.Invoke(slot) == true) Interlocked.Decrement(ref kept);
+    }
 
     /// <inheritdoc />
     public bool CompareAndSet(string slot, string? expected, string? next)
@@ -469,24 +532,56 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
         if (expected == null)
         {
             if (next == null) return !cells.ContainsKey(slot);
-            var added = cells.TryAdd(slot, new Cell(next, Interlocked.Increment(ref order)));
-            if (added) Bound();
-            return added;
+            return Insert(slot, next);
         }
         if (!cells.TryGetValue(slot, out var cell) || !string.Equals(cell.Value, expected, StringComparison.Ordinal)) return false;
-        if (next == null) return cells.TryRemove(new KeyValuePair<string, Cell>(slot, cell));
+        if (next == null)
+        {
+            if (!cells.TryRemove(new KeyValuePair<string, Cell>(slot, cell))) return false;
+            Removed(slot);
+            return true;
+        }
         return cells.TryUpdate(slot, new Cell(next, cell.Order), cell);
     }
 
     /// <inheritdoc />
     public bool AtomicCompareAndSet => true;
 
+    bool Insert(string slot, string entry)
+    {
+        var mine = new Cell(entry, Interlocked.Increment(ref order));
+        if (!cells.TryAdd(slot, mine)) return false;
+        if (Keep?.Invoke(slot) == true)
+        {
+            Interlocked.Increment(ref kept);
+            return true;
+        }
+        inserted.Enqueue((slot, mine.Order));
+        Bound();
+        return true;
+    }
+
     void Bound()
     {
-        if (cells.Count <= max) return;
-        foreach (var oldest in cells.OrderBy(entry => entry.Value.Order).Take(cells.Count - max).Select(entry => entry.Key).ToList())
+        if (max > 0)
         {
-            cells.TryRemove(oldest, out _);
+            while (cells.Count - Volatile.Read(ref kept) > max && inserted.TryDequeue(out var oldest))
+            {
+                if (!cells.TryGetValue(oldest.Slot, out var cell) || cell.Order != oldest.Order) continue;
+                if (cells.TryRemove(new KeyValuePair<string, Cell>(oldest.Slot, cell))) Evicted?.Invoke(oldest.Slot, cell.Value);
+            }
+        }
+        if (inserted.Count <= 2 * cells.Count + 1024) return;
+        lock (sweep)
+        {
+            if (inserted.Count <= 2 * cells.Count + 1024) return;
+            // Constant time per insert, amortised: a sweep runs only once the
+            // stale entries outnumber the live ones by 1024.
+            var count = inserted.Count;
+            for (var i = 0; i < count && inserted.TryDequeue(out var item); i++)
+            {
+                if (cells.TryGetValue(item.Slot, out var cell) && cell.Order == item.Order) inserted.Enqueue(item);
+            }
         }
     }
 
@@ -522,7 +617,8 @@ public static class TokenCacheHardening
     /// <summary>
     /// Turns core dumps off for this process (Linux: <c>prctl(PR_SET_DUMPABLE, 0)</c> and
     /// <c>setrlimit(RLIMIT_CORE, 0)</c>; macOS: <c>setrlimit</c>). False where it could not, or on
-    /// Windows, where it does nothing.
+    /// Windows, where it does nothing. Irreversible: the HARD core-size limit is lowered to 0 too,
+    /// and an unprivileged process cannot raise it again (nor can its children).
     /// </summary>
     public static bool DisableCoreDumps()
     {

@@ -14,20 +14,23 @@ The application holds its grants (`Grant`: the access token, the manage and cont
 | Encrypted grants in progress | **on**: each sealed with AES-256-GCM (`System.Security.Cryptography.AesGcm`, 16-byte tag, a fresh 12-byte nonce per write) under a random 32-byte key generated with the client, held only in its memory (pinned, never exported, never logged) | none needed |
 | Hashed keys | **on**: a grant in progress is kept under HMAC-SHA-256 of its id; a revoked continuation URI is remembered as its SHA-256 | none |
 | Lifetime of a grant in progress | **on**: `transactionTtlSec`, checked when the finish arrives, as before | `transactionTtlSec` |
-| Single-flight rotation | **on**: `EnsureFresh` rotates a grant once, however many callers hold it | none |
+| Single-flight rotation | **on**: `EnsureFresh` rotates a grant once, however many callers hold it, and whether they hold the same `Grant` object or one rebuilt from storage | none |
+| Grant-in-progress id | **on**: `Pending.Id` is 32 random bytes (base64url), independent of the interaction nonces, which are internal and sealed | none |
 | Redaction of tokens and nonces in `ToString` | **on** | none |
 | Wiping of key and plaintext buffers | **on** | none |
 | Process hardening (core dumps off, locked key pages) | **off** | `TokenCacheHardening.DisableCoreDumps()`, `new MemoryCacheKeyProvider(lockMemory: true)` |
 
 ## Encrypted grants in progress
 
-Each entry is the envelope `{"v":1,"kid":"…","nonce":"…","ct":"…"}` of `TokenCacheEnvelope`, its additional authenticated data the UTF-8 of `iya-token-cache/v1`, the namespace `gnap-pending`, the hashed key and the key id, each preceded by its four-byte big-endian length. A finish's browser ids are looked up by their hash; a push finish names none, so each grant in progress is opened and its interaction hash compared, as before. The application's `context` object is held beside the sealed entry as it is. An entry that does not open is dropped.
+Each entry is the envelope `{"v":1,"kid":"…","nonce":"…","ct":"…"}` of `TokenCacheEnvelope`, its additional authenticated data the UTF-8 of `iya-token-cache/v1`, the namespace `gnap-pending`, the hashed key and the key id, each preceded by its four-byte big-endian length. A finish's browser ids are looked up by their hash. A push finish names none, and its hash covers the `interact_ref` the server chose at the finish, so it cannot be looked up ahead of time: the grants in progress are taken under the client's lock, opened and compared outside it, and the one that matches is claimed under the lock again (of several finishes of one interaction presented at once, exactly one gets it). At most 1,000 grants are in progress.
+
+**`Pending.Id` is a random value of its own** (32 bytes, base64url), not the interaction's client nonce: the application keeps it in a cookie or a URL, and the nonces, which the interaction hash is made of, stay internal (`Pending.ClientNonce` and `Pending.ServerNonce` are no longer public) and sealed. `FinishRedirect(query, allowedIds)` takes the id as before. The application's `context` object is held beside the sealed entry as it is. An entry that does not open is dropped.
 
 The grants in progress stay in the process that started them (see the README's thread-safety table). The key providers and the string-level store interface in `TokenCache.cs` (the same file in the four C# libraries) are there for the libraries that cache sessions; this one has no store to plug them into.
 
 ## Rotation
 
-`EnsureFresh(grant)` returns the grant while its access token has more than a minute left. Otherwise one caller rotates it (`Rotate`); every other caller holding the same `Grant` object waits and gets the rotated grant, and a later call with the old object gets it too, so the manage token is never presented twice. Keep the grant `EnsureFresh` returns.
+`EnsureFresh(grant)` returns the grant while its access token has more than a minute left. Otherwise one caller rotates it (`Rotate`); every other caller holding that grant waits and gets the rotated grant, and a later call with the old grant gets it too, so the manage token is never presented twice. A grant is recognised by the HMAC of its manage URI and manage token, not by the object, so an application that rebuilds its `Grant` from a session store still rotates once. The client remembers the last 1,000 rotations for an hour. Keep the grant `EnsureFresh` returns.
 
 ## Redaction and wiping
 
@@ -41,4 +44,4 @@ The grants in progress stay in the process that started them (see the README's t
 
 ## Process hardening (opt-in)
 
-The library never changes the host process by itself. `TokenCacheHardening.DisableCoreDumps()` turns core dumps off (Linux `prctl(PR_SET_DUMPABLE, 0)` and `setrlimit(RLIMIT_CORE, 0)`; macOS `setrlimit`; nothing on Windows) and returns whether it could.
+The library never changes the host process by itself. `TokenCacheHardening.DisableCoreDumps()` turns core dumps off (Linux `prctl(PR_SET_DUMPABLE, 0)` and `setrlimit(RLIMIT_CORE, 0)`; macOS `setrlimit`; nothing on Windows) and returns whether it could. **It cannot be undone**: it lowers the hard `RLIMIT_CORE` limit to 0 as well, which an unprivileged process cannot raise again, and child processes inherit it.

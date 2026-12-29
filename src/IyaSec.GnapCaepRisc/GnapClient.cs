@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -50,9 +49,16 @@ static class Redact
 
 public sealed class Pending
 {
+    /// <summary>
+    /// The id the application keeps (in a cookie or a URL) and gives back to
+    /// <see cref="GnapClient.FinishRedirect(string, IReadOnlyList{string})"/>: 32 random bytes,
+    /// base64url, independent of everything the interaction hash is made of.
+    /// </summary>
     public string Id { get; init; }
-    public string ClientNonce { get; init; }
-    public string ServerNonce { get; init; }
+    // The nonces are inputs of the interaction-finish hash: internal, and
+    // sealed while the grant is in progress.
+    internal string ClientNonce { get; init; }
+    internal string ServerNonce { get; init; }
     public Continuation Continuation { get; init; }
     public double ContinueNotBefore { get; init; }
     public string GrantEndpoint { get; init; }
@@ -93,10 +99,17 @@ public sealed class GnapClient
     readonly MemoryCacheKeyProvider pendingKeys = new();
     readonly Dictionary<string, (string Sealed, object Context, double CreatedAt)> pending = new();
     const string PendingSpace = "gnap-pending";
-    // Single flight per grant in EnsureFresh: one rotation, and the grant it
-    // produced for every caller that held the same grant object.
-    readonly ConditionalWeakTable<Grant, object> rotating = new();
-    readonly ConditionalWeakTable<Grant, Grant> rotated = new();
+    // Single flight per grant in EnsureFresh, keyed by the HMAC of its manage
+    // URI and manage token (not by the Grant object, so an application that
+    // rebuilds its Grant from storage still gets one rotation): one rotation,
+    // and the grant it produced for every caller that held the same grant.
+    // Striped locks, and a bounded memo of what each spent manage token was
+    // rotated into.
+    readonly object[] rotationGates = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+    readonly Dictionary<string, (Grant Next, long At)> rotated = new(StringComparer.Ordinal);
+    readonly Queue<string> rotatedOrder = new();
+    const int RotatedMax = 1000;
+    const long RotatedMs = 3_600_000;
     readonly Dictionary<string, byte> used = new();
     readonly LinkedList<string> revoked = new();
     const int RevokedRemembered = 10000;
@@ -316,11 +329,23 @@ public sealed class GnapClient
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (grant.ExpiresAt == null || grant.ExpiresAt.Value - now > 60000) return grant;
-        lock (rotating.GetValue(grant, _ => new object()))
+        if (grant.Manage == null || string.IsNullOrEmpty(grant.Manage.Uri) || string.IsNullOrEmpty(grant.Manage.AccessToken)) return Rotate(grant);
+        var key = TokenCacheSlots.Session(pendingKeys, "manage\0" + grant.Manage.Uri + "\0" + grant.Manage.AccessToken);
+        lock (rotationGates[(StringComparer.Ordinal.GetHashCode(key) & int.MaxValue) % rotationGates.Length])
         {
-            if (rotated.TryGetValue(grant, out var already)) return already == grant ? grant : EnsureFresh(already);
+            Grant already = null;
+            lock (rotated)
+            {
+                if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) already = memo.Next;
+            }
+            if (already != null) return EnsureFresh(already);
             var next = Rotate(grant);
-            rotated.AddOrUpdate(grant, next);
+            lock (rotated)
+            {
+                if (!rotated.ContainsKey(key)) rotatedOrder.Enqueue(key);
+                rotated[key] = (next, now);
+                while (rotated.Count > RotatedMax && rotatedOrder.TryDequeue(out var oldest)) rotated.Remove(oldest);
+            }
             return next;
         }
     }
@@ -390,6 +415,13 @@ public sealed class GnapClient
         return redirect;
     }
 
+    static string NewPendingId()
+    {
+        var bytes = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
+        return JsonUtil.B64Url(bytes);
+    }
+
     Pending RememberPending(JsonObject answer, string clientNonce, object context, string expectedSub)
     {
         var finish = JsonUtil.Str(JsonUtil.Obj(answer["interact"])?["finish"]);
@@ -399,7 +431,7 @@ public sealed class GnapClient
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var item = new Pending
         {
-            Id = clientNonce, ClientNonce = clientNonce, ServerNonce = finish, Continuation = cont,
+            Id = NewPendingId(), ClientNonce = clientNonce, ServerNonce = finish, Continuation = cont,
             ContinueNotBefore = now + wait * 1000, GrantEndpoint = Config.GrantEndpoint, CreatedAt = now,
             Context = context, ExpectedSub = expectedSub
         };
@@ -416,41 +448,62 @@ public sealed class GnapClient
 
     Pending Match(string digest, string interactRef, IReadOnlyList<string> allowed, bool useAllow)
     {
+        // The candidates are taken under the lock, opened and compared outside
+        // it, and the one that matches is claimed under it again: a push
+        // finish names no id, and its hash covers the interact_ref the server
+        // chose at the finish, so no index can be built ahead of it; this
+        // keeps the decryption of up to 1000 grants in progress off the lock.
+        List<(string Slot, string Sealed, object Context)> candidates;
         lock (gate)
         {
             if (used.ContainsKey(digest)) throw new GnapException("validation", "this interaction finish was already used");
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             // The browser's own ids are looked up by their hash; a push finish
             // names none, so every grant in progress is a candidate.
             var slots = useAllow
-                ? (allowed ?? Array.Empty<string>()).Where(id => !string.IsNullOrEmpty(id)).Select(id => TokenCacheSlots.Session(pendingKeys, id)).Distinct().ToList()
-                : pending.Keys.ToList();
+                ? (allowed ?? Array.Empty<string>()).Where(id => !string.IsNullOrEmpty(id)).Select(id => TokenCacheSlots.Session(pendingKeys, id)).Distinct()
+                : pending.Keys;
+            candidates = new List<(string, string, object)>();
             foreach (var slot in slots)
             {
-                if (!pending.TryGetValue(slot, out var held)) continue;
-                var item = OpenPending(slot, held.Sealed, held.Context);
-                if (item == null)
+                if (pending.TryGetValue(slot, out var held)) candidates.Add((slot, held.Sealed, held.Context));
+            }
+        }
+        foreach (var candidate in candidates)
+        {
+            var item = OpenPending(candidate.Slot, candidate.Sealed, candidate.Context);
+            if (item == null)
+            {
+                lock (gate) RemoveIfUnchanged(candidate.Slot, candidate.Sealed);
+                continue;
+            }
+            var expected = Proofs.InteractionHash(item.ClientNonce, item.ServerNonce, interactRef, item.GrantEndpoint);
+            if (!JsonUtil.TimingEqual(digest, expected)) continue;
+            lock (gate)
+            {
+                // Claimed here, under the lock: of several finishes of one
+                // interaction presented at once, exactly one gets the grant in
+                // progress; the others see it used (or gone).
+                if (used.ContainsKey(digest)) throw new GnapException("validation", "this interaction finish was already used");
+                if (!RemoveIfUnchanged(candidate.Slot, candidate.Sealed)) break;
+                if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - item.CreatedAt > Config.TransactionTtlSec * 1000)
                 {
-                    pending.Remove(slot);
-                    continue;
-                }
-                var expected = Proofs.InteractionHash(item.ClientNonce, item.ServerNonce, interactRef, item.GrantEndpoint);
-                if (!JsonUtil.TimingEqual(digest, expected)) continue;
-                if (now - item.CreatedAt > Config.TransactionTtlSec * 1000)
-                {
-                    pending.Remove(slot);
                     throw new GnapException("validation", "the approval took too long; start again", context: item.Context);
                 }
-                // Claimed here, under the same lock as the check above: of
-                // several finishes of one interaction presented at once, exactly
-                // one gets the grant in progress; the others see it used.
-                pending.Remove(slot);
                 used[digest] = 1;
                 while (used.Count > 1000) used.Remove(used.Keys.First());
                 return item;
             }
         }
         throw new GnapException("validation", useAllow ? "this finish is not a sign-in this browser started" : "the interaction hash matches no grant in progress");
+    }
+
+    // Under gate: removes a grant in progress only if it is still the entry
+    // that was read.
+    bool RemoveIfUnchanged(string slot, string sealedEntry)
+    {
+        if (!pending.TryGetValue(slot, out var held) || !string.Equals(held.Sealed, sealedEntry, StringComparison.Ordinal)) return false;
+        pending.Remove(slot);
+        return true;
     }
 
     string SealPending(string slot, Pending item)
