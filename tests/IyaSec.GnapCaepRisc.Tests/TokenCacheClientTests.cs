@@ -60,7 +60,18 @@ public partial class ClientTests
         }
         Assert.DoesNotContain(nonce, pending.ToString());
         Assert.DoesNotContain(nonce, result.ToString() ?? "");
-        Assert.DoesNotContain(typeof(Pending).GetProperties(BindingFlags.Public | BindingFlags.Instance), p => p.Name.Contains("Nonce"));
+        // The old nonce properties still compile, are marked obsolete, and are always null.
+#pragma warning disable CS0618
+        Assert.Null(pending.ClientNonce);
+        Assert.Null(pending.ServerNonce);
+        var legacy = new Pending { Id = "x", ClientNonce = "ignored", ServerNonce = "ignored" };
+        Assert.Null(legacy.ClientNonce);
+        Assert.Null(legacy.ServerNonce);
+#pragma warning restore CS0618
+        foreach (var name in new[] { "ClientNonce", "ServerNonce" })
+        {
+            Assert.NotNull(typeof(Pending).GetProperty(name)!.GetCustomAttributes(typeof(ObsoleteAttribute), false).SingleOrDefault());
+        }
         // The id is taken back unchanged.
         var digest = FinishHash(nonce, "ref-id");
         var done = gnap.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest, ["interact_ref"] = "ref-id" }, new[] { pending.Id });

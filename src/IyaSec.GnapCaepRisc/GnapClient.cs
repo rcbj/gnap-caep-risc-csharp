@@ -57,8 +57,16 @@ public sealed class Pending
     public string Id { get; init; }
     // The nonces are inputs of the interaction-finish hash: internal, and
     // sealed while the grant is in progress.
-    internal string ClientNonce { get; init; }
-    internal string ServerNonce { get; init; }
+    internal string SealedClientNonce { get; init; }
+    internal string SealedServerNonce { get; init; }
+
+    /// <summary>Always null: the interaction nonces are no longer exposed. Kept so code that reads it still compiles.</summary>
+    [Obsolete("The interaction nonces are no longer exposed; this property is always null. Keep Pending.Id, which FinishRedirect takes.")]
+    public string ClientNonce { get => null; init { } }
+
+    /// <summary>Always null: the interaction nonces are no longer exposed. Kept so code that reads it still compiles.</summary>
+    [Obsolete("The interaction nonces are no longer exposed; this property is always null. Keep Pending.Id, which FinishRedirect takes.")]
+    public string ServerNonce { get => null; init { } }
     public Continuation Continuation { get; init; }
     public double ContinueNotBefore { get; init; }
     public string GrantEndpoint { get; init; }
@@ -431,7 +439,7 @@ public sealed class GnapClient
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var item = new Pending
         {
-            Id = NewPendingId(), ClientNonce = clientNonce, ServerNonce = finish, Continuation = cont,
+            Id = NewPendingId(), SealedClientNonce = clientNonce, SealedServerNonce = finish, Continuation = cont,
             ContinueNotBefore = now + wait * 1000, GrantEndpoint = Config.GrantEndpoint, CreatedAt = now,
             Context = context, ExpectedSub = expectedSub
         };
@@ -476,7 +484,7 @@ public sealed class GnapClient
                 lock (gate) RemoveIfUnchanged(candidate.Slot, candidate.Sealed);
                 continue;
             }
-            var expected = Proofs.InteractionHash(item.ClientNonce, item.ServerNonce, interactRef, item.GrantEndpoint);
+            var expected = Proofs.InteractionHash(item.SealedClientNonce, item.SealedServerNonce, interactRef, item.GrantEndpoint);
             if (!JsonUtil.TimingEqual(digest, expected)) continue;
             lock (gate)
             {
@@ -510,7 +518,7 @@ public sealed class GnapClient
     {
         var doc = new JsonObject
         {
-            ["id"] = item.Id, ["cn"] = item.ClientNonce, ["sn"] = item.ServerNonce,
+            ["id"] = item.Id, ["cn"] = item.SealedClientNonce, ["sn"] = item.SealedServerNonce,
             ["cu"] = item.Continuation.Uri, ["ct"] = item.Continuation.AccessToken,
             ["nb"] = item.ContinueNotBefore, ["ge"] = item.GrantEndpoint, ["at"] = item.CreatedAt,
         };
@@ -536,7 +544,7 @@ public sealed class GnapClient
             if (JsonUtil.Obj(JsonNode.Parse(plain)) is not JsonObject doc) return null;
             return new Pending
             {
-                Id = JsonUtil.Str(doc["id"]), ClientNonce = JsonUtil.Str(doc["cn"]), ServerNonce = JsonUtil.Str(doc["sn"]),
+                Id = JsonUtil.Str(doc["id"]), SealedClientNonce = JsonUtil.Str(doc["cn"]), SealedServerNonce = JsonUtil.Str(doc["sn"]),
                 Continuation = new Continuation
                 {
                     Uri = JsonUtil.Str(doc["cu"]), AccessToken = JsonUtil.Str(doc["ct"]),
