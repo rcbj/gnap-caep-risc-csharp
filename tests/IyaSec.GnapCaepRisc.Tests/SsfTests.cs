@@ -61,6 +61,40 @@ public partial class SsfTests
     }
 
     [Fact]
+    public void AnAccountWideEventWithASessionInItsSubjectEndsEverySessionOfThePerson()
+    {
+        var state = TxState.Start();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(state.Base, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-d1", Person = "urn:uuid:dora", Email = "dora@example.com", IdpSession = "IDP-D1" });
+        receiver.Track(new TrackedSession { LocalId = "L-d2", Person = "urn:uuid:dora", Email = "dora@example.com", IdpSession = "IDP-D2" });
+        receiver.Track(new TrackedSession { LocalId = "L-e1", Person = "urn:uuid:eve", Email = "eve@example.com", IdpSession = "IDP-E1" });
+        JsonObject Complex() => JsonNode.Parse("""
+        {"format":"complex","user":{"format":"iss_sub","sub":"urn:uuid:dora"},"session":{"format":"opaque","id":"IDP-D1"}}
+        """).AsObject();
+        // session-revoked narrows to the session it names...
+        state.Deliver(Events.SessionRevoked, Complex(), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1" }, ended);
+        // Acknowledged, so it is not delivered again.
+        receiver.PollOnce();
+        receiver.Track(new TrackedSession { LocalId = "L-d1", Person = "urn:uuid:dora", Email = "dora@example.com", IdpSession = "IDP-D1" });
+        ended.Clear();
+        // ...an account-wide event does not, though its subject names one session.
+        state.Deliver(Events.AccountDisabled, Complex(), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1", "L-d2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        state.Stop();
+    }
+
+    [Fact]
     public void PollsWithTheGnapTokenAndAcknowledges()
     {
         var state = TxState.Start();

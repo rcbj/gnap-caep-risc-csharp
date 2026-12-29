@@ -634,13 +634,14 @@ public sealed class SignalsReceiver
         if (eventType == Events.Verification || eventType == Events.StreamUpdated) return new List<string>();
         lock (mu)
         {
-            if (subject.TryGetValue("idp_session", out var idp) && !string.IsNullOrEmpty(idp))
-            {
-                var found = index.ByIdp(idp);
-                if (found.Count > 0 || eventType == Events.SessionRevoked) return found;
-            }
+            // Only a session-revoked narrows to the session the subject names;
+            // an account-wide event ends every session of the person, even
+            // when its subject also names one session.
+            subject.TryGetValue("idp_session", out var idp);
+            if (!string.IsNullOrEmpty(idp) && eventType == Events.SessionRevoked) return index.ByIdp(idp);
             if (subject.TryGetValue("person", out var person) && !string.IsNullOrEmpty(person)) return index.ByPerson(person);
             if (subject.TryGetValue("email", out var email) && !string.IsNullOrEmpty(email)) return index.ByEmail(email);
+            if (!string.IsNullOrEmpty(idp)) return index.ByIdp(idp);
             return new List<string>();
         }
     }

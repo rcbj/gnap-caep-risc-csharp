@@ -60,12 +60,19 @@ public sealed class Pending
     internal string SealedClientNonce { get; init; }
     internal string SealedServerNonce { get; init; }
 
-    /// <summary>Always null: the interaction nonces are no longer exposed. Kept so code that reads it still compiles.</summary>
-    [Obsolete("The interaction nonces are no longer exposed; this property is always null. Keep Pending.Id, which FinishRedirect takes.")]
+    /// <summary>
+    /// Deprecated, and always null: the interaction nonces are no longer exposed. Kept so code that
+    /// reads or sets it still compiles (a value set is ignored). Keep <see cref="Id"/>, which
+    /// <c>FinishRedirect</c> takes.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public string ClientNonce { get => null; init { } }
 
-    /// <summary>Always null: the interaction nonces are no longer exposed. Kept so code that reads it still compiles.</summary>
-    [Obsolete("The interaction nonces are no longer exposed; this property is always null. Keep Pending.Id, which FinishRedirect takes.")]
+    /// <summary>
+    /// Deprecated, and always null: the interaction nonces are no longer exposed. Kept so code that
+    /// reads or sets it still compiles (a value set is ignored).
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public string ServerNonce { get => null; init { } }
     public Continuation Continuation { get; init; }
     public double ContinueNotBefore { get; init; }
@@ -111,9 +118,10 @@ public sealed class GnapClient
     // URI and manage token (not by the Grant object, so an application that
     // rebuilds its Grant from storage still gets one rotation): one rotation,
     // and the grant it produced for every caller that held the same grant.
-    // Striped locks, and a bounded memo of what each spent manage token was
-    // rotated into.
-    readonly object[] rotationGates = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+    // One rotation in flight per manage token (callers of that token wait on
+    // it; no lock is held across the HTTP call), and a bounded memo of what
+    // each spent manage token was rotated into.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Grant>> rotating = new(StringComparer.Ordinal);
     readonly Dictionary<string, (Grant Next, long At)> rotated = new(StringComparer.Ordinal);
     readonly Queue<string> rotatedOrder = new();
     const int RotatedMax = 1000;
@@ -339,23 +347,42 @@ public sealed class GnapClient
         if (grant.ExpiresAt == null || grant.ExpiresAt.Value - now > 60000) return grant;
         if (grant.Manage == null || string.IsNullOrEmpty(grant.Manage.Uri) || string.IsNullOrEmpty(grant.Manage.AccessToken)) return Rotate(grant);
         var key = TokenCacheSlots.Session(pendingKeys, "manage\0" + grant.Manage.Uri + "\0" + grant.Manage.AccessToken);
-        lock (rotationGates[(StringComparer.Ordinal.GetHashCode(key) & int.MaxValue) % rotationGates.Length])
+        Grant already = null;
+        lock (rotated)
         {
-            Grant already = null;
-            lock (rotated)
-            {
-                if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) already = memo.Next;
-            }
-            if (already != null) return EnsureFresh(already);
-            var next = Rotate(grant);
-            lock (rotated)
-            {
-                if (!rotated.ContainsKey(key)) rotatedOrder.Enqueue(key);
-                rotated[key] = (next, now);
-                while (rotated.Count > RotatedMax && rotatedOrder.TryDequeue(out var oldest)) rotated.Remove(oldest);
-            }
-            return next;
+            if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) already = memo.Next;
         }
+        if (already != null) return EnsureFresh(already);
+        var mine = new Lazy<Grant>(() => RotateOnce(key, grant), LazyThreadSafetyMode.ExecutionAndPublication);
+        var flight = rotating.GetOrAdd(key, mine);
+        try
+        {
+            var next = flight.Value;
+            return ReferenceEquals(flight, mine) ? next : EnsureFresh(next);
+        }
+        finally
+        {
+            if (ReferenceEquals(flight, mine)) rotating.TryRemove(new KeyValuePair<string, Lazy<Grant>>(key, mine));
+        }
+    }
+
+    // The one rotation of a manage token: a caller that joined late finds the
+    // memo instead of rotating again.
+    Grant RotateOnce(string key, Grant grant)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        lock (rotated)
+        {
+            if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) return memo.Next;
+        }
+        var next = Rotate(grant);
+        lock (rotated)
+        {
+            if (!rotated.ContainsKey(key)) rotatedOrder.Enqueue(key);
+            rotated[key] = (next, now);
+            while (rotated.Count > RotatedMax && rotatedOrder.TryDequeue(out var oldest)) rotated.Remove(oldest);
+        }
+        return next;
     }
 
     void Discover()

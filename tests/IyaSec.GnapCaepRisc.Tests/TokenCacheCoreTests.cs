@@ -153,7 +153,7 @@ public class TokenCacheCoreTests
     [Fact]
     public void OpeningTellsAMissingKeyFromAnEntryThatDoesNotAuthenticate()
     {
-        var rotated = new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) });
+        var rotated = new StaticCacheKeyProvider("k2", new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) }, Key(9));
         var behind = new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(1) });
         var entry = TokenCacheEnvelope.Seal(rotated, "ns", "slot", Encoding.UTF8.GetBytes("secret"));
         Assert.Equal(TokenCacheOpen.NoKey, TokenCacheEnvelope.TryOpen(behind, "ns", "slot", entry, out _));
@@ -195,5 +195,54 @@ public class TokenCacheCoreTests
         Assert.Equal(10, churn.Count);
         Assert.Null(churn.Get("y0"));
         Assert.NotNull(churn.Get("y1"));
+    }
+
+    [Fact]
+    public void Base64UrlIsReadStrictly()
+    {
+        Assert.Equal(new byte[] { 0xfb, 0xff }, TokenCacheEnvelope.FromBase64Url("-_8"));
+        Assert.Null(TokenCacheEnvelope.FromBase64Url("+/8"));
+        Assert.Null(TokenCacheEnvelope.FromBase64Url("-_8="));
+        Assert.Null(TokenCacheEnvelope.FromBase64Url("-_ 8"));
+        Assert.Null(TokenCacheEnvelope.FromBase64Url("-_9"));
+        Assert.Null(TokenCacheEnvelope.FromBase64Url("AAAAA"));
+        // An envelope whose fields are not in the one canonical form does not open.
+        var keys = new StaticCacheKeyProvider(Key(3));
+        var entry = TokenCacheEnvelope.Seal(keys, "ns", "slot", Encoding.UTF8.GetBytes("secret"));
+        Assert.NotNull(TokenCacheEnvelope.Open(keys, "ns", "slot", entry));
+        var ct = System.Text.Json.JsonDocument.Parse(entry).RootElement.GetProperty("ct").GetString()!;
+        var padded = entry.Replace(ct, ct + "=");
+        Assert.Equal(TokenCacheOpen.Invalid, TokenCacheEnvelope.TryOpen(keys, "ns", "slot", padded, out _));
+        var standard = entry.Replace(ct, ct.Replace('-', '+').Replace('_', '/'));
+        if (standard != entry) Assert.Equal(TokenCacheOpen.Invalid, TokenCacheEnvelope.TryOpen(keys, "ns", "slot", standard, out _));
+    }
+
+    [Fact]
+    public void TheMemoryStoreDropsAnExpiredEntryBeforeALiveOne()
+    {
+        var dropped = new List<string>();
+        var store = new MemoryTokenCacheStore(2) { Evicted = (slot, _) => dropped.Add(slot) };
+        store.Set("live", "v");
+        store.Set("expiring", "v", DateTime.UtcNow.AddMilliseconds(100));
+        Thread.Sleep(200);
+        store.Set("new", "v");
+        Assert.Equal(new[] { "expiring" }, dropped);
+        Assert.Equal("v", store.Get("live"));
+        Assert.Equal("v", store.Get("new"));
+        // An expired entry is never read back.
+        store.Set("brief", "v", DateTime.UtcNow.AddMilliseconds(50));
+        Thread.Sleep(100);
+        Assert.Null(store.Get("brief"));
+    }
+
+    [Fact]
+    public void SeveralKeysNeedAnIndexKeyTheSameInEveryProcess()
+    {
+        var keys = new Dictionary<string, byte[]> { ["k1"] = Key(1), ["k2"] = Key(2) };
+        Assert.Throws<ArgumentException>(() => new StaticCacheKeyProvider("k2", keys));
+        // With one, the processes before and after the switch name a session alike.
+        var before = new StaticCacheKeyProvider("k1", keys, Key(9));
+        var after = new StaticCacheKeyProvider("k2", keys, Key(9));
+        Assert.Equal(TokenCacheSlots.Session(before, "s"), TokenCacheSlots.Session(after, "s"));
     }
 }

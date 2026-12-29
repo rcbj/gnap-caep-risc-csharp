@@ -99,9 +99,10 @@ public sealed class StaticCacheKeyProvider : ICacheKeyProvider, IDisposable
 
     /// <summary>
     /// Keys by id, <paramref name="currentKid"/> the one new entries use, and
-    /// <paramref name="indexKey"/> (32 bytes) the slot-key HMAC key. Without an index key it is
-    /// derived from the current key, so a rotation then changes every slot key and the sessions in
-    /// the store sign in once again; give one explicitly to rotate without that.
+    /// <paramref name="indexKey"/> (32 bytes) the slot-key HMAC key. With one key and no index key
+    /// it is derived from that key. With more than one key an index key is required: derived from
+    /// whichever key is current, it would differ between the processes that have switched to a new
+    /// key and those that have not, and the two halves would name the same session differently.
     /// </summary>
     public StaticCacheKeyProvider(string currentKid, IReadOnlyDictionary<string, byte[]> keySet, byte[]? indexKey = null)
     {
@@ -118,9 +119,13 @@ public sealed class StaticCacheKeyProvider : ICacheKeyProvider, IDisposable
             if (indexKey.Length != 32) throw new ArgumentException("the index key must be 32 bytes", nameof(indexKey));
             index = (byte[])indexKey.Clone();
         }
-        else
+        else if (keys.Count == 1)
         {
             index = HMACSHA256.HashData(keys[currentKid], Encoding.UTF8.GetBytes("iya-token-cache/v1 index"));
+        }
+        else
+        {
+            throw new ArgumentException("with more than one key an index key is required, the same in every process", nameof(indexKey));
         }
     }
 
@@ -314,21 +319,31 @@ public static class TokenCacheEnvelope
     /// <summary>Base64url without padding.</summary>
     public static string Base64Url(ReadOnlySpan<byte> bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    static byte[]? FromBase64Url(string text)
+    /// <summary>
+    /// Strict base64url without padding: only <c>[A-Za-z0-9_-]</c>, never a length that leaves one
+    /// character over, and only the one encoding of the bytes (no stray trailing bits). Null
+    /// otherwise.
+    /// </summary>
+    public static byte[]? FromBase64Url(string text)
     {
-        var padded = text.Replace('-', '+').Replace('_', '/');
-        switch (padded.Length % 4)
+        if (text == null || text.Length % 4 == 1) return null;
+        foreach (var c in text)
         {
-            case 2:
-                padded += "==";
-                break;
-            case 3:
-                padded += "=";
-                break;
-            case 1:
-                return null;
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return null;
         }
-        return Convert.FromBase64String(padded);
+        var padded = text.Replace('-', '+').Replace('_', '/');
+        if (padded.Length % 4 == 2) padded += "==";
+        else if (padded.Length % 4 == 3) padded += "=";
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(padded);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+        return Base64Url(bytes) == text ? bytes : null;
     }
 
     sealed class ArrayBufferWriter : System.Buffers.IBufferWriter<byte>
@@ -403,6 +418,26 @@ public sealed class TokenCacheOptions
     /// <summary>The most sessions the in-memory store holds (oldest dropped first at the insert).</summary>
     public int MaxSessions { get; set; } = 100_000;
 
+    /// <summary>
+    /// The most sessions one subject (or one provider session, or one email address) holds in a
+    /// protected store; a new sign-in beyond it ends that subject's oldest session. 256;
+    /// <c>0</c> for no cap.
+    /// </summary>
+    public int MaxSessionsPerSubject { get; set; } = 256;
+
+    /// <summary>When an entry created and last used at these times expires (UTC), or null for never.</summary>
+    public DateTime? ExpiresAt(DateTime createdAt, DateTime lastUsedAt)
+    {
+        DateTime? at = null;
+        if (AbsoluteLifetime > TimeSpan.Zero && createdAt != default) at = createdAt + AbsoluteLifetime;
+        if (IdleTimeout > TimeSpan.Zero && lastUsedAt != default)
+        {
+            var idle = lastUsedAt + IdleTimeout;
+            if (at == null || idle < at) at = idle;
+        }
+        return at;
+    }
+
     /// <summary>How often a read writes <c>lastUsedAt</c> back, at most. One minute.</summary>
     public TimeSpan TouchInterval { get; set; } = TimeSpan.FromMinutes(1);
 
@@ -447,14 +482,26 @@ public interface ITokenCacheStore
 
     /// <summary>True when <see cref="CompareAndSet"/> is atomic.</summary>
     bool AtomicCompareAndSet => false;
+
+    /// <summary>
+    /// Writes an entry that is of no use after <paramref name="expiresAt"/> (UTC; null: no expiry).
+    /// A shared store should implement it with a store-side time to live (Redis <c>PX</c>, an SQL
+    /// expiry column swept by the database), so an entry nobody reads again still goes; the
+    /// default ignores the time.
+    /// </summary>
+    void Set(string slot, string entry, DateTime? expiresAt) => Set(slot, entry);
+
+    /// <summary><see cref="CompareAndSet(string, string, string)"/> with the new entry's expiry, as <see cref="Set(string, string, DateTime?)"/>.</summary>
+    bool CompareAndSet(string slot, string? expected, string? next, DateTime? expiresAt) => CompareAndSet(slot, expected, next);
 }
 
 /// <summary>
-/// The library's in-memory <see cref="ITokenCacheStore"/>: bounded (the oldest INSERTED entry is
-/// dropped first, at the insert, in constant time), with an atomic compare-and-set. Two protected
-/// stores built over one instance behave like two processes over one shared store, which is how
-/// the tests use it. <see cref="Evicted"/> is told of every entry the bound drops; an entry
-/// <see cref="Keep"/> names is never dropped and not counted.
+/// The library's in-memory <see cref="ITokenCacheStore"/>: bounded, with an atomic
+/// compare-and-set. At the bound, an expired entry is dropped before a live one, and otherwise the
+/// oldest INSERTED entry, at the insert. Two protected stores built over one instance behave like
+/// two processes over one shared store, which is how the tests use it. <see cref="Evicted"/> is
+/// told of every entry the bound drops; an entry <see cref="Keep"/> names is never dropped and not
+/// counted. An expired entry is never returned by <see cref="Get"/>.
 /// </summary>
 public sealed class MemoryTokenCacheStore : ITokenCacheStore
 {
@@ -462,11 +509,13 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
     {
         public readonly string Value;
         public readonly long Order;
+        public readonly long Expires;
 
-        public Cell(string value, long order)
+        public Cell(string value, long order, long expires)
         {
             Value = value;
             Order = order;
+            Expires = expires;
         }
     }
 
@@ -475,6 +524,10 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
     // one entry here; a removed cell leaves a stale entry, skipped when it
     // comes up and swept when they outnumber the live ones.
     readonly ConcurrentQueue<(string Slot, long Order)> inserted = new();
+    // Expiry order, under its own lock: each write of an entry with an
+    // expiry adds one; a stale one (the cell changed or went) is skipped.
+    readonly PriorityQueue<(string Slot, Cell Cell), long> expiring = new();
+    readonly object expiryGate = new();
     readonly object sweep = new();
     readonly int max;
     long order;
@@ -498,20 +551,40 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
     /// <summary>The number of entries held.</summary>
     public int Count => cells.Count;
 
-    /// <inheritdoc />
-    public string? Get(string slot) => cells.TryGetValue(slot, out var cell) ? cell.Value : null;
+    static long Ticks(DateTime? at) => at == null ? long.MaxValue : at.Value.ToUniversalTime().Ticks;
 
     /// <inheritdoc />
-    public void Set(string slot, string entry)
+    public string? Get(string slot)
     {
+        if (!cells.TryGetValue(slot, out var cell)) return null;
+        if (cell.Expires <= DateTime.UtcNow.Ticks)
+        {
+            if (cells.TryRemove(new KeyValuePair<string, Cell>(slot, cell))) Removed(slot);
+            return null;
+        }
+        return cell.Value;
+    }
+
+    /// <inheritdoc />
+    public void Set(string slot, string entry) => Set(slot, entry, null);
+
+    /// <inheritdoc />
+    public void Set(string slot, string entry, DateTime? expiresAt)
+    {
+        var expires = Ticks(expiresAt);
         while (true)
         {
             if (cells.TryGetValue(slot, out var cell))
             {
-                if (cells.TryUpdate(slot, new Cell(entry, cell.Order), cell)) return;
+                var next = new Cell(entry, cell.Order, expires);
+                if (cells.TryUpdate(slot, next, cell))
+                {
+                    Expiring(slot, next);
+                    return;
+                }
                 continue;
             }
-            if (Insert(slot, entry)) return;
+            if (Insert(slot, entry, expires)) return;
         }
     }
 
@@ -527,29 +600,37 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
     }
 
     /// <inheritdoc />
-    public bool CompareAndSet(string slot, string? expected, string? next)
+    public bool CompareAndSet(string slot, string? expected, string? next) => CompareAndSet(slot, expected, next, null);
+
+    /// <inheritdoc />
+    public bool CompareAndSet(string slot, string? expected, string? next, DateTime? expiresAt)
     {
+        var expires = Ticks(expiresAt);
         if (expected == null)
         {
-            if (next == null) return !cells.ContainsKey(slot);
-            return Insert(slot, next);
+            if (next == null) return Get(slot) == null;
+            if (cells.TryGetValue(slot, out var stale) && stale.Expires <= DateTime.UtcNow.Ticks && cells.TryRemove(new KeyValuePair<string, Cell>(slot, stale))) Removed(slot);
+            return Insert(slot, next, expires);
         }
-        if (!cells.TryGetValue(slot, out var cell) || !string.Equals(cell.Value, expected, StringComparison.Ordinal)) return false;
+        if (!cells.TryGetValue(slot, out var cell) || !string.Equals(cell.Value, expected, StringComparison.Ordinal) || cell.Expires <= DateTime.UtcNow.Ticks) return false;
         if (next == null)
         {
             if (!cells.TryRemove(new KeyValuePair<string, Cell>(slot, cell))) return false;
             Removed(slot);
             return true;
         }
-        return cells.TryUpdate(slot, new Cell(next, cell.Order), cell);
+        var replaced = new Cell(next, cell.Order, expires);
+        if (!cells.TryUpdate(slot, replaced, cell)) return false;
+        Expiring(slot, replaced);
+        return true;
     }
 
     /// <inheritdoc />
     public bool AtomicCompareAndSet => true;
 
-    bool Insert(string slot, string entry)
+    bool Insert(string slot, string entry, long expires)
     {
-        var mine = new Cell(entry, Interlocked.Increment(ref order));
+        var mine = new Cell(entry, Interlocked.Increment(ref order), expires);
         if (!cells.TryAdd(slot, mine)) return false;
         if (Keep?.Invoke(slot) == true)
         {
@@ -557,31 +638,79 @@ public sealed class MemoryTokenCacheStore : ITokenCacheStore
             return true;
         }
         inserted.Enqueue((slot, mine.Order));
+        Expiring(slot, mine);
         Bound();
         return true;
+    }
+
+    void Expiring(string slot, Cell cell)
+    {
+        if (max <= 0 || cell.Expires == long.MaxValue) return;
+        lock (expiryGate) expiring.Enqueue((slot, cell), cell.Expires);
     }
 
     void Bound()
     {
         if (max > 0)
         {
-            while (cells.Count - Volatile.Read(ref kept) > max && inserted.TryDequeue(out var oldest))
+            var now = DateTime.UtcNow.Ticks;
+            while (cells.Count - Volatile.Read(ref kept) > max)
             {
+                // An expired entry first, the earliest to expire; a stale
+                // queue item (the cell changed or went) is dropped.
+                (string Slot, Cell Cell) due = default;
+                var found = false;
+                lock (expiryGate)
+                {
+                    while (expiring.TryPeek(out var item, out var at))
+                    {
+                        if (!cells.TryGetValue(item.Slot, out var live) || !ReferenceEquals(live, item.Cell))
+                        {
+                            expiring.Dequeue();
+                            continue;
+                        }
+                        if (at > now) break;
+                        expiring.Dequeue();
+                        due = item;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                {
+                    if (cells.TryRemove(new KeyValuePair<string, Cell>(due.Slot, due.Cell))) Evicted?.Invoke(due.Slot, due.Cell.Value);
+                    continue;
+                }
+                if (!inserted.TryDequeue(out var oldest)) break;
                 if (!cells.TryGetValue(oldest.Slot, out var cell) || cell.Order != oldest.Order) continue;
                 if (cells.TryRemove(new KeyValuePair<string, Cell>(oldest.Slot, cell))) Evicted?.Invoke(oldest.Slot, cell.Value);
             }
         }
-        if (inserted.Count <= 2 * cells.Count + 1024) return;
-        lock (sweep)
+        if (inserted.Count > 2 * cells.Count + 1024)
         {
-            if (inserted.Count <= 2 * cells.Count + 1024) return;
-            // Constant time per insert, amortised: a sweep runs only once the
-            // stale entries outnumber the live ones by 1024.
-            var count = inserted.Count;
-            for (var i = 0; i < count && inserted.TryDequeue(out var item); i++)
+            lock (sweep)
             {
-                if (cells.TryGetValue(item.Slot, out var cell) && cell.Order == item.Order) inserted.Enqueue(item);
+                // Constant time per insert, amortised: a sweep runs only once the
+                // stale entries outnumber the live ones by 1024.
+                if (inserted.Count > 2 * cells.Count + 1024)
+                {
+                    var count = inserted.Count;
+                    for (var i = 0; i < count && inserted.TryDequeue(out var item); i++)
+                    {
+                        if (cells.TryGetValue(item.Slot, out var cell) && cell.Order == item.Order) inserted.Enqueue(item);
+                    }
+                }
             }
+        }
+        lock (expiryGate)
+        {
+            if (expiring.Count <= 2 * cells.Count + 1024) return;
+            var live = new List<((string, Cell), long)>();
+            while (expiring.TryDequeue(out var item, out var at))
+            {
+                if (cells.TryGetValue(item.Slot, out var cell) && ReferenceEquals(cell, item.Cell)) live.Add((item, at));
+            }
+            foreach (var (item, at) in live) expiring.Enqueue(item, at);
         }
     }
 

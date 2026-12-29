@@ -308,6 +308,11 @@ public partial class ClientTests
         }
 
         public readonly JsonObject ClaimExtras = new();
+        // A rotation presenting this manage token is answered only once Hold
+        // is set; any other "manage-" token is accepted while it is set.
+        public volatile string HeldToken;
+        public readonly ManualResetEventSlim Hold = new(true);
+        public readonly ManualResetEventSlim HeldEntered = new(false);
 
         public JsonObject ClaimSnapshot()
         {
@@ -503,7 +508,14 @@ public partial class ClientTests
             }
             if (path == "/token/grant-9" && ctx.Request.Method == "POST")
             {
-                if (ctx.Request.Headers.Authorization.ToString() != "GNAP manage-1")
+                var presented = ctx.Request.Headers.Authorization.ToString();
+                var held = HeldToken;
+                if (held != null && presented == "GNAP " + held)
+                {
+                    HeldEntered.Set();
+                    Hold.Wait(TimeSpan.FromSeconds(30));
+                }
+                if (presented != "GNAP manage-1" && !(held != null && presented.StartsWith("GNAP manage-", StringComparison.Ordinal)))
                 {
                     await Write(ctx, 401, new JsonObject { ["error"] = "invalid_token" });
                     return;

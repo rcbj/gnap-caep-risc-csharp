@@ -60,17 +60,19 @@ public partial class ClientTests
         }
         Assert.DoesNotContain(nonce, pending.ToString());
         Assert.DoesNotContain(nonce, result.ToString() ?? "");
-        // The old nonce properties still compile, are marked obsolete, and are always null.
-#pragma warning disable CS0618
+        // The old nonce properties still compile, with no warning (a build that
+        // treats warnings as errors still builds), and are always null.
         Assert.Null(pending.ClientNonce);
         Assert.Null(pending.ServerNonce);
         var legacy = new Pending { Id = "x", ClientNonce = "ignored", ServerNonce = "ignored" };
         Assert.Null(legacy.ClientNonce);
         Assert.Null(legacy.ServerNonce);
-#pragma warning restore CS0618
         foreach (var name in new[] { "ClientNonce", "ServerNonce" })
         {
-            Assert.NotNull(typeof(Pending).GetProperty(name)!.GetCustomAttributes(typeof(ObsoleteAttribute), false).SingleOrDefault());
+            var property = typeof(Pending).GetProperty(name)!;
+            Assert.Empty(property.GetCustomAttributes(typeof(ObsoleteAttribute), false));
+            var hidden = (System.ComponentModel.EditorBrowsableAttribute)property.GetCustomAttributes(typeof(System.ComponentModel.EditorBrowsableAttribute), false).Single();
+            Assert.Equal(System.ComponentModel.EditorBrowsableState.Never, hidden.State);
         }
         // The id is taken back unchanged.
         var digest = FinishHash(nonce, "ref-id");
@@ -142,6 +144,45 @@ public partial class ClientTests
         Assert.Single(As.Seen, call => call.Url == "/token/grant-9" && call.Method == "POST");
         Assert.All(got, g => Assert.Same(got[0], g));
         Assert.Equal("access-2", got[0].AccessToken);
+    }
+
+    [Fact]
+    public void Concurrency_a_rotation_in_flight_holds_up_no_other_grant()
+    {
+        As.Reset();
+        var gnap = ClientFor("httpsig");
+        var uri = As.Base + "/token/grant-9";
+        // Two manage tokens that the client's own keyed hash would put on the
+        // same one of 64 stripes: a lock per stripe held across the HTTP call
+        // would make the second wait for the first.
+        var keys = (ICacheKeyProvider)typeof(GnapClient).GetField("pendingKeys", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(gnap)!;
+        int Stripe(string token) => (StringComparer.Ordinal.GetHashCode(TokenCacheSlots.Session(keys, "manage\0" + uri + "\0" + token)) & int.MaxValue) % 64;
+        var first = "manage-held";
+        var second = Enumerable.Range(0, 10_000).Select(i => "manage-other-" + i).First(token => Stripe(token) == Stripe(first));
+        Grant Expiring(string token) => new()
+        {
+            AccessToken = "access-1", ExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000,
+            Manage = new Continuation { Uri = uri, AccessToken = token },
+        };
+        As.HeldToken = first;
+        As.Hold.Reset();
+        As.HeldEntered.Reset();
+        try
+        {
+            var held = new Thread(() => gnap.EnsureFresh(Expiring(first)));
+            held.Start();
+            Assert.True(As.HeldEntered.Wait(TimeSpan.FromSeconds(30)));
+            var other = Task.Run(() => gnap.EnsureFresh(Expiring(second)));
+            Assert.True(other.Wait(TimeSpan.FromSeconds(10)), "a rotation in flight held up another grant's");
+            Assert.Equal("access-2", other.Result.AccessToken);
+            As.Hold.Set();
+            Assert.True(held.Join(TimeSpan.FromSeconds(30)));
+        }
+        finally
+        {
+            As.Hold.Set();
+            As.HeldToken = null;
+        }
     }
 
     [Fact]
