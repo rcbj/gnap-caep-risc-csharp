@@ -19,6 +19,11 @@
     <PackageTags>gnap;caep;risc;ssf;oauth</PackageTags>
   </PropertyGroup>
 
+  <!-- The tests reach the provider internals (AlgorithmTable, JoseProviders). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="IyaSec.GnapCaepRisc.Tests" />
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>

@@ -156,7 +156,7 @@ public static class SignatureAlgorithms
     /// to <see cref="CryptoProvider.Iya"/>: ES256K, EdDSA and Ed25519, ML-DSA, SLH-DSA and the
     /// composites. The key has passed <see cref="JwkFits"/>. Never throws.
     /// </summary>
-    public static bool VerifyIya(string alg, Func<string, string?> member, byte[] input, byte[] signature)
+    internal static bool VerifyIya(string alg, Func<string, string?> member, byte[] input, byte[] signature)
     {
         try
         {

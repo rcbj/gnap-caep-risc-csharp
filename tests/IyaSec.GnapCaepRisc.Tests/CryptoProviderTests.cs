@@ -47,18 +47,27 @@ public class CryptoProviderTests
     }
 
     /// <summary>
+    /// The key rules hold in every provider entry point, not only above them: RS256 with an RSA
+    /// key of 1024 bits neither verifies nor signs, where the same check with 2048 bits does.
+    /// </summary>
+    [Fact]
+    public void TheProvidersApplyTheKeyRulesThemselves() => ProviderFixtures.KeyRulesHold();
+
+    /// <summary>
     /// Base64url segments are decoded strictly (RFC 7515 section 2): a last character whose unused
     /// bits are not zero names the same octets, and is refused for Standard and Iya rows alike, in
     /// the token and in a JWK member.
     /// </summary>
     [Theory]
-    // ES256 is the Standard row: every segment of the RS256 vectors (RSA-3072) is a multiple of four long.
+    // RS256 and ES256 are Standard rows. RS256-2048 is signed here (see Load): every segment of
+    // the RS256 vectors (RSA-3072) is a multiple of four long, so it has no unused bits to alter.
+    [InlineData("RS256-2048")]
     [InlineData("ES256")]
     [InlineData("EdDSA-ed25519")]
     [InlineData("ML-DSA-44")]
     public void Base64UrlSegmentsAreDecodedStrictly(string name)
     {
-        var vector = JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, name + ".json")))!.AsObject();
+        var vector = Load(name);
         var keys = Keys(vector);
         var token = (string)vector["token"]!;
         JwsVerify.Compact(token, keys);
@@ -76,12 +85,21 @@ public class CryptoProviderTests
             Assert.Contains("not base64url", err.Message);
         }
         Assert.True(tried > 0);
-        var kty = (string)keys[0]["kty"]!;
-        if (kty is "RSA" or "EC" or "OKP")
+        // A JWK member that is not canonical base64url is not a key: one whose last character has
+        // unused bits set, and one with padding (which covers a member whose length is a multiple of four).
+        var members = (string)keys[0]["kty"]! switch
         {
-            var member = kty == "RSA" ? "n" : "x";
-            var altered = NonCanonical((string)keys[0][member]!);
-            if (altered != null)
+            "RSA" => new[] { "n", "e" },
+            "EC" => new[] { "x", "y" },
+            "OKP" => new[] { "x" },
+            "AKP" => new[] { "pub" },
+            _ => Array.Empty<string>(),
+        };
+        Assert.NotEmpty(members);
+        foreach (var member in members)
+        {
+            var value = (string)keys[0][member]!;
+            foreach (var altered in new[] { NonCanonical(value), value + "=" }.Where(item => item != null))
             {
                 var copy = keys.Select(key => key.DeepClone().AsObject()).ToList();
                 copy[0][member] = altered;
@@ -127,6 +145,31 @@ public class CryptoProviderTests
     }
 
     static List<JsonObject> Keys(JsonObject vector) => vector["jwks"]!["keys"]!.AsArray().Select(key => key!.DeepClone().AsObject()).ToList();
+
+    /// <summary>
+    /// An interop vector by name, or <c>RS256-2048</c>: an RS256 token signed here with a fresh
+    /// RSA-2048 key, in the vectors' shape. Its 256-octet signature is 342 characters long, so its
+    /// last character has unused bits; so does the 2048-bit modulus in its JWK.
+    /// </summary>
+    static JsonObject Load(string name)
+    {
+        if (name != "RS256-2048") return JsonNode.Parse(File.ReadAllText(Path.Combine(Vectors, name + ".json")))!.AsObject();
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var key = rsa.ExportParameters(false);
+        static string B64(byte[] data) => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var input = B64(System.Text.Encoding.UTF8.GetBytes("{\"alg\":\"RS256\",\"kid\":\"rs-2048\"}")) + "." +
+            B64(System.Text.Encoding.UTF8.GetBytes("{\"iss\":\"https://issuer.example\",\"jti\":\"rs-2048\"}"));
+        var signature = rsa.SignData(System.Text.Encoding.ASCII.GetBytes(input), System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        return new JsonObject
+        {
+            ["alg"] = "RS256",
+            ["token"] = input + "." + B64(signature),
+            ["jwks"] = new JsonObject
+            {
+                ["keys"] = new JsonArray(new JsonObject { ["kty"] = "RSA", ["kid"] = "rs-2048", ["n"] = B64(key.Modulus!), ["e"] = B64(key.Exponent!) }),
+            },
+        };
+    }
 
     /// <summary>The segment with its last character's unused low bit set, or null when it has no unused bits.</summary>
     internal static string? NonCanonical(string segment)

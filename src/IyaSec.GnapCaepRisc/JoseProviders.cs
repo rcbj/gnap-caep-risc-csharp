@@ -18,12 +18,14 @@ namespace IyaSec.Gnap;
 /// So the handler parses every token, and moving an algorithm to the standard library is one row
 /// of the table. The caller's policy (which keys may be tried, RSA of 2048 bits or more, the EC
 /// curve and the AKP alg of the key, crit and none refused) stays above both providers, in
-/// <see cref="SignatureAlgorithms.JwkFits"/> and the caller. The factory and the handler are built
+/// <see cref="SignatureAlgorithms.JwkFits"/> and the caller, and every method here applies the key
+/// rules again itself, so none of them verifies with a key the policy refuses. The factory and the handler are built
 /// once and never changed, so concurrent verifications share them safely.
-/// This file is the same in the four C# libraries; the HMAC and key-in-hand methods are used
-/// by the OpenID Connect and GNAP ones.
+/// This file is the same in the four C# libraries, except that only the OpenID Connect one has the
+/// HMAC and key-in-hand verification methods (VerifyHmacCompact, VerifyHmacRaw, VerifyStandard),
+/// which only it uses.
 /// </summary>
-public static class JoseProviders
+internal static class JoseProviders
 {
     /// <summary>The one factory: no provider cache (two transmitters may reuse a kid), our provider for the Iya rows.</summary>
     static readonly CryptoProviderFactory Factory = new()
@@ -32,7 +34,18 @@ public static class JoseProviders
         CustomCryptoProvider = new IyaJoseCryptoProvider(),
     };
 
-    static readonly JsonWebTokenHandler Handler = new() { MapInboundClaims = false };
+    /// <summary>
+    /// The largest token the handler reads: 2 MiB, the most this library's HTTP client reads from
+    /// any response, so no token that reaches it is refused for its size (the handler's own default
+    /// is 250 KB). A post-quantum SET is a few tens of kilobytes.
+    /// </summary>
+    internal const int MaximumTokenSizeInBytes = 2 * 1024 * 1024;
+
+    static readonly JsonWebTokenHandler Handler = new()
+    {
+        MapInboundClaims = false,
+        MaximumTokenSizeInBytes = MaximumTokenSizeInBytes,
+    };
 
     /// <summary>
     /// Validates the compact JWS <paramref name="token"/>, signed with <paramref name="alg"/>, with
@@ -40,15 +53,19 @@ public static class JoseProviders
     /// through <see cref="JsonWebTokenHandler"/>. Returns the index of the key that verified, or -1.
     /// Nothing about the claims is checked here: the caller checks them, as before. Never throws.
     /// </summary>
-    public static int VerifyCompact(string token, string alg, IReadOnlyList<Func<string, string?>> keys)
+    internal static int VerifyCompact(string token, string alg, IReadOnlyList<Func<string, string?>> keys)
     {
         if (!SignatureAlgorithms.Jws.Contains(alg)) return -1;
         // Every segment is decoded strictly (no padding, zero unused bits) before the handler sees it.
         var segments = token.Split('.');
         if (segments.Length != 3 || segments.Any(segment => SignatureAlgorithms.B64Url(segment) == null)) return -1;
+        var signature = SignatureAlgorithms.B64Url(segments[2])!;
         var candidates = new List<SecurityKey>();
         for (var index = 0; index < keys.Count; index++)
-            candidates.Add(new MemberJwk(keys[index], index));
+        {
+            // The key rules, again: RSA of 2048 bits or more, the EC curve, the OKP crv, the AKP alg.
+            if (SignatureAlgorithms.JwkFits(alg, keys[index], signature)) candidates.Add(new MemberJwk(keys[index], index));
+        }
         if (candidates.Count == 0) return -1;
         var parameters = new TokenValidationParameters
         {
@@ -78,86 +95,42 @@ public static class JoseProviders
     }
 
     /// <summary>
-    /// Validates the compact JWS <paramref name="token"/>, MACed with HS256, HS384 or HS512, with
-    /// <paramref name="secret"/> through <see cref="JsonWebTokenHandler"/>. The caller has checked
-    /// the secret's length (RFC 7518 section 3.2) and that HMAC is allowed at all. Never throws.
+    /// The key rules for a key in hand: RSA of <see cref="SignatureAlgorithms.MinRsaBits"/> bits or
+    /// more for RS* and PS*, and for ES256/384/512 an EC key of the algorithm's size (P-256, P-384,
+    /// P-521). Null when the key does not fit.
     /// </summary>
-    public static bool VerifyHmacCompact(string token, string alg, byte[] secret)
+    static SecurityKey? StandardKey(string alg, System.Security.Cryptography.AsymmetricAlgorithm key)
     {
-        if (alg is not ("HS256" or "HS384" or "HS512") || secret.Length == 0) return false;
-        var segments = token.Split('.');
-        if (segments.Length != 3 || segments.Any(segment => SignatureAlgorithms.B64Url(segment) == null)) return false;
-        var parameters = new TokenValidationParameters
-        {
-            ValidateIssuer = false,
-            ValidateAudience = false,
-            ValidateLifetime = false,
-            RequireExpirationTime = false,
-            RequireAudience = false,
-            ValidateIssuerSigningKey = false,
-            ValidateTokenReplay = false,
-            RequireSignedTokens = true,
-            ValidAlgorithms = new[] { alg },
-            IssuerSigningKey = new SymmetricSecurityKey(secret),
-            CryptoProviderFactory = Factory,
-        };
-        try
-        {
-            var result = Handler.ValidateTokenAsync(token, parameters).GetAwaiter().GetResult();
-            return result.IsValid && result.SecurityToken is JsonWebToken verified && verified.Alg == alg;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// One HMAC JWS signature over <paramref name="input"/> through Microsoft.IdentityModel
-    /// (a constant-time comparison). The caller has checked the secret's length. Never throws.
-    /// </summary>
-    public static bool VerifyHmacRaw(string alg, byte[] secret, byte[] input, byte[] signature)
-    {
-        if (alg is not ("HS256" or "HS384" or "HS512") || secret.Length == 0) return false;
-        return VerifyWith(new SymmetricSecurityKey(secret), alg, input, signature);
-    }
-
-    /// <summary>
-    /// One JWS signature over <paramref name="input"/> with an RSA or NIST-curve EC public key
-    /// already in hand (a Standard row), through Microsoft.IdentityModel. Never throws.
-    /// </summary>
-    public static bool VerifyStandard(string alg, System.Security.Cryptography.AsymmetricAlgorithm key, byte[] input, byte[] signature)
-    {
-        if (!AlgorithmTable.Has(AlgorithmTable.Jws, alg) || AlgorithmTable.Of(AlgorithmTable.Jws, alg) != CryptoProvider.Standard) return false;
-        SecurityKey securityKey;
         switch (key)
         {
-            case System.Security.Cryptography.RSA rsa:
-                if (rsa.KeySize < SignatureAlgorithms.MinRsaBits) return false;
-                securityKey = new RsaSecurityKey(rsa);
-                break;
-            case System.Security.Cryptography.ECDsa ec:
-                securityKey = new ECDsaSecurityKey(ec);
-                break;
+            case System.Security.Cryptography.RSA rsa when alg[0] is 'R' or 'P':
+                return rsa.KeySize >= SignatureAlgorithms.MinRsaBits ? new RsaSecurityKey(rsa) : null;
+            case System.Security.Cryptography.ECDsa ec when alg.StartsWith("ES", StringComparison.Ordinal):
+                return OnCurve(ec, alg) ? new ECDsaSecurityKey(ec) : null;
             default:
-                return false;
+                return null;
         }
-        return VerifyWith(securityKey, alg, input, signature);
     }
 
-    static bool VerifyWith(SecurityKey key, string alg, byte[] input, byte[] signature)
+    /// <summary>
+    /// Whether an EC key is on the algorithm's NIST curve (ES256 P-256, ES384 P-384, ES512 P-521),
+    /// read from the curve's OID, never from the key size alone (secp256k1 is 256 bits too).
+    /// </summary>
+    static bool OnCurve(System.Security.Cryptography.ECDsa ec, string alg)
     {
+        var (oid, names) = alg switch
+        {
+            "ES256" => ("1.2.840.10045.3.1.7", new[] { "nistP256", "ECDSA_P256", "secp256r1", "prime256v1" }),
+            "ES384" => ("1.3.132.0.34", new[] { "nistP384", "ECDSA_P384", "secp384r1" }),
+            "ES512" => ("1.3.132.0.35", new[] { "nistP521", "ECDSA_P521", "secp521r1" }),
+            _ => ("", Array.Empty<string>()),
+        };
+        if (oid.Length == 0) return false;
         try
         {
-            var provider = Factory.CreateForVerifying(key, alg);
-            try
-            {
-                return provider.Verify(input, signature);
-            }
-            finally
-            {
-                Factory.ReleaseSignatureProvider(provider);
-            }
+            var curve = ec.ExportParameters(false).Curve;
+            if (!curve.IsNamed || curve.Oid == null) return false;
+            return curve.Oid.Value == oid || (curve.Oid.Value == null && names.Contains(curve.Oid.FriendlyName));
         }
         catch (Exception)
         {
@@ -171,10 +144,11 @@ public static class JoseProviders
     /// <see cref="SignatureProvider"/>, the Iya rows through this library's own code. The caller has
     /// checked the key against the algorithm (<see cref="SignatureAlgorithms.JwkFits"/>). Never throws.
     /// </summary>
-    public static bool VerifyRaw(string alg, Func<string, string?> member, byte[] input, byte[] signature)
+    internal static bool VerifyRaw(string alg, Func<string, string?> member, byte[] input, byte[] signature)
     {
         try
         {
+            if (!SignatureAlgorithms.JwkFits(alg, member, signature)) return false;
             if (AlgorithmTable.Of(AlgorithmTable.Jws, alg) == CryptoProvider.Iya)
                 return SignatureAlgorithms.VerifyIya(alg, member, input, signature);
             var key = new MemberJwk(member, 0);
@@ -199,15 +173,10 @@ public static class JoseProviders
     /// Microsoft.IdentityModel (a Standard row): RSASSA-PKCS1-v1_5, RSASSA-PSS (salt the hash
     /// length) or ECDSA as r || s. Null when <paramref name="alg"/> is not a Standard row.
     /// </summary>
-    public static byte[]? SignStandard(string alg, System.Security.Cryptography.AsymmetricAlgorithm key, byte[] input)
+    internal static byte[]? SignStandard(string alg, System.Security.Cryptography.AsymmetricAlgorithm key, byte[] input)
     {
-        if (AlgorithmTable.Of(AlgorithmTable.Jws, alg) != CryptoProvider.Standard) return null;
-        SecurityKey securityKey = key switch
-        {
-            System.Security.Cryptography.RSA rsa => new RsaSecurityKey(rsa),
-            System.Security.Cryptography.ECDsa ec => new ECDsaSecurityKey(ec),
-            _ => throw new ArgumentException("not an RSA or EC key"),
-        };
+        if (!AlgorithmTable.Has(AlgorithmTable.Jws, alg) || AlgorithmTable.Of(AlgorithmTable.Jws, alg) != CryptoProvider.Standard) return null;
+        var securityKey = StandardKey(alg, key) ?? throw new ArgumentException("the key does not fit " + alg + " (RSA of " + SignatureAlgorithms.MinRsaBits + " bits or more, or the algorithm's EC curve)");
         var provider = Factory.CreateForSigning(securityKey, alg);
         try
         {
