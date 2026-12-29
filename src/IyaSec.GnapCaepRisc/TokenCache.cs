@@ -280,7 +280,8 @@ public static class TokenCacheEnvelope
         return output.ToArray();
     }
 
-    internal static string Base64Url(ReadOnlySpan<byte> bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    /// <summary>Base64url without padding.</summary>
+    public static string Base64Url(ReadOnlySpan<byte> bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     static byte[]? FromBase64Url(string text)
     {

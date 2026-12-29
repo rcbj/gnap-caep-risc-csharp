@@ -22,7 +22,7 @@ public partial class ClientTests
         var gnap = ClientFor("httpsig");
         var (result, request) = Started(gnap);
         var pending = PendingOf(gnap);
-        Assert.Equal(1, pending.Count);
+        Assert.Single(pending);
         foreach (DictionaryEntry entry in pending)
         {
             var slot = (string)entry.Key;
@@ -37,7 +37,7 @@ public partial class ClientTests
         var digest = FinishHash(request["interact"]["finish"]["nonce"].GetValue<string>(), "ref-1");
         var done = gnap.FinishRedirect(new Dictionary<string, string> { ["hash"] = digest, ["interact_ref"] = "ref-1" }, new[] { result.Pending.Id });
         Assert.Equal("access-1", done.Grant.AccessToken);
-        Assert.Equal(0, pending.Count);
+        Assert.Empty(pending);
     }
 
     [Fact]

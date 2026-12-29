@@ -68,8 +68,8 @@ public class TokenCacheCoreTests
     [Fact]
     public void SlotKeysAreHashed()
     {
-        var keys = new StaticCacheKeyProvider(Key(4));
-        Assert.Equal(TokenCacheEnvelope.Base64Url(HMACSHA256.HashData(Key(4), Encoding.UTF8.GetBytes("abc"))), TokenCacheSlots.Session(keys, "abc"));
+        var keys = new StaticCacheKeyProvider("k1", new Dictionary<string, byte[]> { ["k1"] = Key(4) }, Key(5));
+        Assert.Equal(TokenCacheEnvelope.Base64Url(HMACSHA256.HashData(Key(5), Encoding.UTF8.GetBytes("abc"))), TokenCacheSlots.Session(keys, "abc"));
         Assert.Equal(TokenCacheEnvelope.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes("abc"))), TokenCacheSlots.Sha256("abc"));
         Assert.Equal(TokenCacheSlots.Sha256("abc"), TokenCacheSlots.Session(null, "abc"));
         Assert.StartsWith("idx.sub.", TokenCacheSlots.Index(keys, "sub", "alice"));
