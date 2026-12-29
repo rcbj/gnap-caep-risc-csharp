@@ -43,6 +43,8 @@ Build **one `GnapClient` and one `SignalsReceiver` per process** and share them 
 | `Http` | Yes | One `HttpClient` per trust setting and host, reused for every call, its connections recycled every two minutes. `Send` blocks the calling thread; `SendAsync` does not. |
 | `Grant`, `Pending`, `Finished` | No | Values for one sign-in. |
 
+The grants in progress the client holds are sealed (AES-256-GCM, a random key held only in memory) under hashed keys, `EnsureFresh` rotates a grant once however many callers hold it, and no token or nonce is printed by `ToString`. [Token state the client holds](docs/token-cache.md) lists every default.
+
 The client's calls are synchronous: `FinishRedirect` and `FinishPush` block the calling thread for the continuation request, and for the grant's `wait` (at most `maxWaitSec`) when the server asks the client to wait. In ASP.NET Core, call them from a handler that may block, or wrap them in `Task.Run`.
 
 ## Signals
