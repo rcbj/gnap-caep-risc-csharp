@@ -19,9 +19,11 @@ namespace IyaSec.Gnap;
 /// algorithms of RFC 7518, RFC 8037 (EdDSA on Ed25519 and Ed448, the key's crv decides), RFC 8812
 /// (ES256K), RFC 9964 (ML-DSA, AKP keys), SLH-DSA (FIPS 205) and composite ML-DSA
 /// (draft-ietf-jose-pq-composite-sigs -03 and -07 encodings).
-/// RSA and ECDSA on the NIST curves use the platform (System.Security.Cryptography); Ed25519,
-/// Ed448, secp256k1, ML-DSA (with a context string) and SLH-DSA use BouncyCastle.Cryptography,
-/// so the result is the same on every operating system .NET 10 runs on. Verification never
+/// Which code verifies each algorithm is <see cref="AlgorithmTable"/>'s choice: the RSA and
+/// NIST-curve ECDSA JWS algorithms are Microsoft.IdentityModel's (<see cref="JoseProviders"/>);
+/// ES256K, EdDSA, ML-DSA, SLH-DSA and the composites are this file's own (<see cref="VerifyIya"/>),
+/// on BouncyCastle.Cryptography, so the result is the same on every operating system .NET 10 runs
+/// on. Verification never
 /// throws: a malformed key or signature is a signature that does not verify.
 /// </summary>
 public static class SignatureAlgorithms
@@ -87,10 +89,28 @@ public static class SignatureAlgorithms
     /// <summary>
     /// Verifies a JWS signature (RFC 7515 section 5.2) over <paramref name="input"/>, the ASCII
     /// octets of <c>header.payload</c>, with one public JWK. <paramref name="member"/> returns a
-    /// JWK member as a string, or null. The key must suit the algorithm: kty, an EC key's crv, an
-    /// OKP key's crv (Ed25519 or Ed448 for EdDSA), and an AKP key's alg.
+    /// JWK member as a string, or null. The key must suit the algorithm (<see cref="JwkFits"/>);
+    /// the provider is the one <see cref="AlgorithmTable"/> names (<see cref="JoseProviders.VerifyRaw"/>).
     /// </summary>
     public static bool VerifyJws(string alg, Func<string, string?> member, byte[] input, byte[] signature)
+    {
+        try
+        {
+            return JwkFits(alg, member, signature) && JoseProviders.VerifyRaw(alg, member, input, signature);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The key rules, above every provider: the JWK's kty is the algorithm's; an RSA key has
+    /// <see cref="MinRsaBits"/> bits or more; an EC key is on the algorithm's curve with
+    /// coordinates (and, given one, a signature) of the field's size; an OKP key's crv is Ed25519
+    /// (or Ed448 for EdDSA); an AKP key's alg is the algorithm itself.
+    /// </summary>
+    public static bool JwkFits(string alg, Func<string, string?> member, byte[]? signature)
     {
         try
         {
@@ -98,11 +118,58 @@ public static class SignatureAlgorithms
             if (kty == null || member("kty") != kty) return false;
             switch (kty)
             {
-                case "RSA": return VerifyRsaJwk(alg, member, input, signature);
-                case "EC": return VerifyEcJwk(alg, member, input, signature);
-                case "OKP": return VerifyOkpJwk(alg, member, input, signature);
+                case "RSA":
+                {
+                    var n = B64Url(member("n"));
+                    if (n == null || B64Url(member("e")) == null) return false;
+                    var modulus = TrimLeadingZeros(n);
+                    var bits = (modulus.Length - 1) * 8;
+                    for (var top = modulus[0]; top != 0; top >>= 1) bits++;
+                    return bits >= MinRsaBits;
+                }
+                case "EC":
+                {
+                    var crv = member("crv");
+                    var expected = alg switch { "ES256" => "P-256", "ES384" => "P-384", "ES512" => "P-521", _ => "secp256k1" };
+                    if (crv != expected) return false;
+                    var size = FieldSize(crv);
+                    var x = B64Url(member("x"));
+                    var y = B64Url(member("y"));
+                    return x != null && y != null && x.Length == size && y.Length == size && (signature == null || signature.Length == 2 * size);
+                }
+                case "OKP":
+                {
+                    var crv = member("crv");
+                    return B64Url(member("x")) != null && (crv == "Ed25519" || (crv == "Ed448" && alg == "EdDSA"));
+                }
             }
-            if (member("alg") != alg) return false;
+            return member("alg") == alg && B64Url(member("pub")) != null;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// This library's own JWS verification, for the algorithms <see cref="AlgorithmTable"/> routes
+    /// to <see cref="CryptoProvider.Iya"/>: ES256K, EdDSA and Ed25519, ML-DSA, SLH-DSA and the
+    /// composites. The key has passed <see cref="JwkFits"/>. Never throws.
+    /// </summary>
+    public static bool VerifyIya(string alg, Func<string, string?> member, byte[] input, byte[] signature)
+    {
+        try
+        {
+            if (!JwkFits(alg, member, signature)) return false;
+            switch (JwsKeyType(alg))
+            {
+                case "EC":
+                    if (alg != "ES256K") return false;
+                    return VerifySecp256k1(B64Url(member("x"))!, B64Url(member("y"))!, SHA256.HashData(input), signature);
+                case "OKP": return VerifyOkpJwk(alg, member, input, signature);
+                case "AKP": break;
+                default: return false;
+            }
             var pub = B64Url(member("pub"));
             if (pub == null) return false;
             if (MlDsas.TryGetValue(alg, out var ml)) return VerifyMlDsa(ml, pub, input, signature, null);
@@ -114,31 +181,6 @@ public static class SignatureAlgorithms
         {
             return false;
         }
-    }
-
-    static bool VerifyRsaJwk(string alg, Func<string, string?> member, byte[] input, byte[] signature)
-    {
-        var n = B64Url(member("n"));
-        var e = B64Url(member("e"));
-        if (n == null || e == null) return false;
-        using var rsa = RSA.Create();
-        rsa.ImportParameters(new RSAParameters { Modulus = TrimLeadingZeros(n), Exponent = TrimLeadingZeros(e) });
-        if (rsa.KeySize < MinRsaBits) return false;
-        var padding = alg.StartsWith("PS", StringComparison.Ordinal) ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1;
-        return rsa.VerifyData(input, signature, ShaFor(alg), padding);
-    }
-
-    static bool VerifyEcJwk(string alg, Func<string, string?> member, byte[] input, byte[] signature)
-    {
-        var crv = member("crv");
-        var expected = alg switch { "ES256" => "P-256", "ES384" => "P-384", "ES512" => "P-521", _ => "secp256k1" };
-        if (crv != expected) return false;
-        var size = FieldSize(crv);
-        var x = B64Url(member("x"));
-        var y = B64Url(member("y"));
-        if (x == null || y == null || x.Length != size || y.Length != size || signature.Length != 2 * size) return false;
-        if (alg == "ES256K") return VerifySecp256k1(x, y, SHA256.HashData(input), signature);
-        return VerifyNistEcdsa(crv, x, y, input, signature, ShaFor(alg), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
     }
 
     static bool VerifyOkpJwk(string alg, Func<string, string?> member, byte[] input, byte[] signature)
@@ -307,13 +349,6 @@ public static class SignatureAlgorithms
         "P-384" => 48,
         "P-521" => 66,
         _ => throw new ArgumentException("unsupported curve"),
-    };
-
-    static HashAlgorithmName ShaFor(string alg) => alg[^3..] switch
-    {
-        "384" => HashAlgorithmName.SHA384,
-        "512" => HashAlgorithmName.SHA512,
-        _ => HashAlgorithmName.SHA256,
     };
 
     static byte[] TrimLeadingZeros(byte[] value)
