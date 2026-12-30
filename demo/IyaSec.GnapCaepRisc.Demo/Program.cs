@@ -154,6 +154,7 @@ sealed class DemoApp
                 ["holdsPolicy"] = view["holdsPolicy"] is bool held && held,
                 ["policyCount"] = view["policyCount"] is int count ? count : view["policyCount"] is long wide ? (int)wide : 0,
                 ["eventsReceived"] = view["eventsReceived"] is long received ? received : view["eventsReceived"] is int narrow ? narrow : 0,
+                ["heartbeats"] = view["heartbeats"] is long beats ? beats : view["heartbeats"] is int few ? few : 0,
                 ["syncToken"] = view["syncToken"] as string ?? "",
                 ["lastError"] = view["lastError"] as string ?? ""
             };

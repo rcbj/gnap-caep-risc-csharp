@@ -48,9 +48,10 @@ public partial class ClientTests
                 ["signals"] = false,
                 ["permitCacheMs"] = 0,
                 ["timeoutMs"] = 2000,
-                ["pollIntervalMs"] = 60000,
-                // The PEP's smallest interval: Ready waits for a heartbeat that
-                // succeeded, and one that did not is retried well within its wait.
+                // The PEP's smallest intervals. Ready waits for the policy and for a
+                // heartbeat that succeeded; a pull or a heartbeat that did not is
+                // retried well within its wait, not after it.
+                ["pollIntervalMs"] = 1000,
                 ["heartbeatIntervalMs"] = 1000,
                 ["fallbackPollMs"] = 60000,
             };
@@ -159,9 +160,7 @@ public partial class ClientTests
                 var held = pep.TryGetProperty("holdsPolicy", out var bit) && bit.ValueKind == JsonValueKind.True;
                 var count = pep.TryGetProperty("policyCount", out var policies) ? Number(policies) : -1;
                 var err = Text(pep, "lastError");
-                // live-status carries no heartbeat count here; the PEP tab draws it.
-                var tab = await demo.Send("GET", "/?tab=pep", browser);
-                var beats = Heartbeats(tab.Body);
+                var beats = pep.TryGetProperty("heartbeats", out var beat) ? Number(beat) : 0;
                 detail = "holdsPolicy=" + held + " policyCount=" + count + " heartbeats=" + beats + " lastError=" + err + " receiver=" + receiver;
                 // Ready is a heartbeat that SUCCEEDED and no problem left after it, not
                 // the first heartbeat's outcome: one that timed out is retried at the
@@ -171,12 +170,6 @@ public partial class ClientTests
             await Task.Delay(100);
         }
         Assert.Fail(detail);
-    }
-
-    static int Heartbeats(string html)
-    {
-        var found = System.Text.RegularExpressions.Regex.Match(html, "<th>Heartbeats</th><td>([0-9]+) ");
-        return found.Success ? int.Parse(found.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
     }
 
     static async Task<string> UntilLog(DemoProcess demo, Browser browser)
@@ -290,9 +283,8 @@ sealed class OrdersPdp : IDisposable
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch { return; }
-            // A thread of its own per request, never the shared pool: other test
-            // classes in this process block pool threads, and a queued answer
-            // could outlast the PEP's timeout.
+            // The handler runs on its own thread, one per request, so a busy
+            // shared pool cannot hold an answer past the PEP's timeout.
             new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
         }
     }
@@ -440,9 +432,8 @@ sealed class VerificationTx : IDisposable
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch { return; }
-            // A thread of its own per request, never the shared pool: other test
-            // classes in this process block pool threads, and a queued answer
-            // could outlast the PEP's timeout.
+            // The handler runs on its own thread, one per request, so a busy
+            // shared pool cannot hold an answer past the PEP's timeout.
             new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
         }
     }

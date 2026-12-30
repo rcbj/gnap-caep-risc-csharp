@@ -64,7 +64,7 @@ public class AuthzenTests
                 }
             }
             foreach (var client in clients)
-                Assert.Equal("", EmbeddedPep.StatusView(client.Pep)["lastError"] as string ?? "");
+                WaitNoProblem(client);
             Assert.True(failures.Count == 0, failures.Count + " of " + table["cases"].AsArray().Count + " cases:\n" + string.Join("\n", failures));
         }
         finally
@@ -127,7 +127,9 @@ public class AuthzenTests
                 ["supportedObligations"] = obligations,
                 ["signals"] = false,
                 ["pollIntervalMs"] = 2000,
-                ["heartbeatIntervalMs"] = 60000,
+                // The PEP's smallest interval: WaitNoProblem waits for a heartbeat
+                // that succeeded, and one that did not is retried well within its wait.
+                ["heartbeatIntervalMs"] = 1000,
                 ["assertionKey"] = keyFile
             }
         }, directory.FullName));
@@ -145,6 +147,25 @@ public class AuthzenTests
             if (view["registered"] is true && policy && !error.Contains("pull", StringComparison.Ordinal)) return;
             Assert.True(DateTime.UtcNow < deadline, what + ": the PEP did not get ready: registered " + view["registered"] + ", holdsPolicy " + view["holdsPolicy"] + ", lastError " + error);
             Thread.Sleep(200);
+        }
+    }
+
+    // No problem is left once the cases have run: a heartbeat has SUCCEEDED and
+    // lastError is empty after it. A heartbeat or a pull that failed on a loaded
+    // runner is retried at its next interval and clears when one succeeds; a
+    // problem the cases caused (a decision that failed) is never cleared, and
+    // fails here.
+    static void WaitNoProblem(GnapClient client)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (true)
+        {
+            var view = EmbeddedPep.StatusView(client.Pep);
+            var error = view["lastError"] as string ?? "";
+            var beats = view["heartbeats"] is long count ? count : 0;
+            if (beats >= 1 && error.Length == 0) return;
+            Assert.True(DateTime.UtcNow < deadline, "the PEP was left with a problem: heartbeats " + beats + ", lastError " + error);
+            Thread.Sleep(100);
         }
     }
 
