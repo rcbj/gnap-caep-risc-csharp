@@ -70,6 +70,12 @@ public sealed class ReceiverOpt
     /// new token. An exception it throws is logged.
     /// </summary>
     public Action<SsfUnauthorized> OnUnauthorized { get; init; }
+    /// <summary>
+    /// The application's GNAP client, if it wants its memo of rotated grants forgotten whenever an
+    /// event ends sessions (as a revocation does), so a stale copy of a grant cannot be followed to
+    /// the grant it was rotated into. Optional.
+    /// </summary>
+    public GnapClient Client { get; init; }
 }
 
 public sealed class SignalsReceiver
@@ -83,6 +89,7 @@ public sealed class SignalsReceiver
     readonly TlsOpt tls;
     readonly Func<SsfRequest, Dictionary<string, string>> headers;
     readonly Action<SsfUnauthorized> onUnauthorized;
+    readonly GnapClient client;
     // Set when a call's 401 was handed to onUnauthorized; the loop reads and clears it.
     int unauthorizedTold;
     readonly List<string> events;
@@ -142,6 +149,7 @@ public sealed class SignalsReceiver
         tls = opt.Tls;
         headers = opt.Headers;
         onUnauthorized = opt.OnUnauthorized;
+        client = opt.Client;
         events = opt.EventsRequested == null ? Events.DefaultRequested.ToList() : opt.EventsRequested.ToList();
         endOn = opt.EndOn == null ? Events.DefaultEnding.ToList() : opt.EndOn.ToList();
         description = opt.Description ?? "";
@@ -172,22 +180,92 @@ public sealed class SignalsReceiver
 
     public void Track(TrackedSession session)
     {
-        TrackedSession replaced;
-        lock (mu) replaced = index.Get(session.LocalId);
-        lock (mu) index.Add(session);
-        if (replaced != null) SubjectGone(replaced);
-        SubjectAdded(session);
+        // The change to the index and its Add/Remove Subject calls are one
+        // step under trackGate, and the calls leave in the order they were
+        // queued; each is decided against the index as it is when it is sent,
+        // so a Remove is never sent while the person has a tracked session.
+        lock (trackGate)
+        {
+            TrackedSession replaced;
+            lock (mu)
+            {
+                replaced = index.Get(session.LocalId);
+                index.Add(session);
+            }
+            if (replaced != null) QueueSubject(false, replaced);
+            QueueSubject(true, session);
+        }
+        SendSubjectCalls();
     }
 
     public void Untrack(string localId)
     {
-        TrackedSession gone;
-        lock (mu)
+        lock (trackGate)
         {
-            gone = index.Get(localId);
-            index.Remove(localId);
+            TrackedSession gone;
+            lock (mu)
+            {
+                gone = index.Get(localId);
+                index.Remove(localId);
+            }
+            if (gone != null) QueueSubject(false, gone);
         }
-        if (gone != null) SubjectGone(gone);
+        SendSubjectCalls();
+    }
+
+    const int MaxSubjectCalls = 1000;
+    readonly object trackGate = new();
+    readonly object subjectLock = new();
+    readonly object sendGate = new();
+    readonly Queue<(bool Add, TrackedSession Session)> subjectCalls = new();
+
+    void QueueSubject(bool add, TrackedSession session)
+    {
+        if (!AddSubjects) return;
+        var dropped = false;
+        lock (subjectLock)
+        {
+            if (subjectCalls.Count >= MaxSubjectCalls)
+            {
+                subjectCalls.Dequeue();
+                dropped = true;
+            }
+            subjectCalls.Enqueue((add, session));
+        }
+        if (dropped) log.Warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest");
+    }
+
+    // One sender at a time: a caller that finds another sending leaves its
+    // calls to that one, which drains until the queue is empty.
+    void SendSubjectCalls()
+    {
+        while (true)
+        {
+            if (!Monitor.TryEnter(sendGate)) return;
+            try
+            {
+                while (true)
+                {
+                    (bool Add, TrackedSession Session) next;
+                    lock (subjectLock)
+                    {
+                        if (subjectCalls.Count == 0) break;
+                        next = subjectCalls.Dequeue();
+                    }
+                    if (next.Add) SubjectAdded(next.Session);
+                    else SubjectGone(next.Session);
+                }
+            }
+            finally
+            {
+                Monitor.Exit(sendGate);
+            }
+            // A call queued after the last look and before the release.
+            lock (subjectLock)
+            {
+                if (subjectCalls.Count == 0) return;
+            }
+        }
     }
 
     public SignalsReceiver On(string eventType, Action<SignalEvent> handler)
@@ -262,6 +340,7 @@ public sealed class SignalsReceiver
 
     public bool PollOnce()
     {
+        SendSubjectCalls();
         Flight mine = null;
         Flight current;
         lock (gate)
@@ -590,6 +669,7 @@ public sealed class SignalsReceiver
             if (JsonUtil.TryNumber(payload["iat"], out var iat)) signal.Iat = iat;
             if (ends)
             {
+                client?.ForgetRotations();
                 // The library's own removals first, so the sessions end
                 // whatever the application's callback does; a callback that
                 // throws is logged, and the SET is still acknowledged.
@@ -603,7 +683,11 @@ public sealed class SignalsReceiver
                         index.Remove(localId);
                     }
                 }
-                foreach (var one in gone) SubjectGone(one);
+                lock (trackGate)
+                {
+                    foreach (var one in gone) QueueSubject(false, one);
+                }
+                SendSubjectCalls();
                 try { onEnd(sessions, signal); }
                 catch (Exception err)
                 {
@@ -640,9 +724,29 @@ public sealed class SignalsReceiver
             if (!string.IsNullOrEmpty(idp) && eventType == Events.SessionRevoked) return index.ByIdp(idp);
             if (subject.TryGetValue("person", out var person) && !string.IsNullOrEmpty(person)) return index.ByPerson(person);
             if (subject.TryGetValue("email", out var email) && !string.IsNullOrEmpty(email)) return index.ByEmail(email);
-            if (!string.IsNullOrEmpty(idp)) return index.ByIdp(idp);
+            if (!string.IsNullOrEmpty(idp)) return OwnersOf(index.ByIdp(idp));
             return new List<string>();
         }
+    }
+
+    // An account-wide event naming only a provider session: every session of
+    // the people who own that provider session's sessions; the provider
+    // session's own sessions only when none has a known owner. Under mu.
+    List<string> OwnersOf(List<string> sessions)
+    {
+        var found = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var owners = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var localId in sessions)
+        {
+            var person = index.Get(localId)?.Person;
+            if (string.IsNullOrEmpty(person) || !owners.Add(person)) continue;
+            foreach (var theirs in index.ByPerson(person))
+            {
+                if (seen.Add(theirs)) found.Add(theirs);
+            }
+        }
+        return owners.Count == 0 ? sessions : found;
     }
 
     static List<string> Audience(JsonNode value)

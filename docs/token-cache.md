@@ -47,3 +47,10 @@ The grants in progress stay in the process that started them (see the README's t
 The library never changes the host process by itself. `TokenCacheHardening.DisableCoreDumps()` turns core dumps off (Linux `prctl(PR_SET_DUMPABLE, 0)` and `setrlimit(RLIMIT_CORE, 0)`; macOS `setrlimit`; nothing on Windows) and returns whether it could. **It cannot be undone**: it lowers the hard `RLIMIT_CORE` limit to 0 as well, which an unprivileged process cannot raise again, and child processes inherit it.
 
 **The receiver ends the sessions before it calls the application.** For an event that ends sessions, the library removes them from its index first and then calls `onEndSessions`; a callback that fails is logged, and the event is still acknowledged.
+
+**Rotation is followed, not repeated.** `EnsureFresh` follows a grant through the grants it was rotated into, keyed by its manage URI, manage token and access token (an answer without `manage` keeps the manage token), never into one holding its own access token, and at most eight steps. The memo is forgotten on `Revoke`, by `ForgetRotatedGrants()`, and, when the receiver is given the client (`ReceiverOpt.Client`), whenever an event ends sessions.
+
+**Subject calls are ordered.** `Track`, `Untrack` and an event that ends sessions queue their Add/Remove Subject calls under one lock, and one sender sends them in order, each decided against the sessions tracked when it is sent, so a Remove is never sent while the person has a tracked session.
+
+**An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and only that provider session's sessions when none has a known owner. Only session-revoked narrows to the session.
+

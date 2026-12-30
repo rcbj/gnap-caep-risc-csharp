@@ -127,6 +127,83 @@ public partial class SsfTests
     }
 
     [Fact]
+    public void Concurrency_a_remove_subject_is_never_sent_after_the_add_of_a_live_session()
+    {
+        var state = TxState.Start();
+        state.PublishSubjects = true;
+        var receiver = new SignalsReceiver(state.Base, (_, _) => { }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        try
+        {
+            for (var round = 0; round < 50; round++)
+            {
+                var person = "urn:uuid:jo" + round;
+                receiver.Track(new TrackedSession { LocalId = "L-" + round + "-1", Person = person, IdpSession = "I1" });
+                using var barrier = new Barrier(2);
+                var untrack = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    receiver.Untrack("L-" + round + "-1");
+                });
+                var track = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    receiver.Track(new TrackedSession { LocalId = "L-" + round + "-2", Person = person, IdpSession = "I2" });
+                });
+                untrack.Start();
+                track.Start();
+                untrack.Join();
+                track.Join();
+                receiver.PollOnce();
+                List<(bool Add, string Who)> calls;
+                lock (state.SubjectCalls) calls = state.SubjectCalls.Where(call => call.Who == person).ToList();
+                Assert.NotEmpty(calls);
+                Assert.True(calls[^1].Add, "round " + round + ": Remove Subject sent after the Add of a live session");
+            }
+        }
+        finally
+        {
+            receiver.Stop();
+            state.Stop();
+        }
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
+    {
+        var state = TxState.Start();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(state.Base, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-g1", Person = "urn:uuid:gil", IdpSession = "IDP-G1" });
+        receiver.Track(new TrackedSession { LocalId = "L-g2", Person = "urn:uuid:gil", IdpSession = "IDP-G2" });
+        receiver.Track(new TrackedSession { LocalId = "L-h1", Person = "urn:uuid:hal", IdpSession = "IDP-H1" });
+        receiver.Track(new TrackedSession { LocalId = "L-n1", IdpSession = "IDP-N1" });
+        JsonObject Sid(string id) => new() { ["format"] = "complex", ["session"] = new JsonObject { ["format"] = "opaque", ["id"] = id } };
+        state.Deliver(Events.AccountDisabled, Sid("IDP-G1"), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-g1", "L-g2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
+        ended.Clear();
+        // No known owner: the provider session's own sessions.
+        state.Deliver(Events.AccountDisabled, Sid("IDP-N1"), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-n1" }, ended);
+        state.Stop();
+    }
+
+    [Fact]
     public void PollsWithTheGnapTokenAndAcknowledges()
     {
         var state = TxState.Start();
@@ -283,6 +360,8 @@ public partial class SsfTests
         public int Unauthorized;
         public List<string> Acked = new();
         public Dictionary<string, Dictionary<string, string>> Errs = new();
+        public volatile bool PublishSubjects;
+        public readonly List<(bool Add, string Who)> SubjectCalls = new();
         readonly List<TxItem> queue = new();
         readonly object gate = new();
         WebApplication app;
@@ -349,8 +428,18 @@ public partial class SsfTests
                     ["jwks_uri"] = Base + "/jwks",
                     ["configuration_endpoint"] = Base + "/ssf/stream",
                     ["verification_endpoint"] = Base + "/ssf/verify",
-                    ["delivery_methods_supported"] = new JsonArray("urn:ietf:rfc:8936")
+                    ["delivery_methods_supported"] = new JsonArray("urn:ietf:rfc:8936"),
+                    ["add_subject_endpoint"] = PublishSubjects ? Base + "/ssf/subjects:add" : null,
+                    ["remove_subject_endpoint"] = PublishSubjects ? Base + "/ssf/subjects:remove" : null,
                 });
+                return;
+            }
+            if (path.StartsWith("/ssf/subjects:", StringComparison.Ordinal) && ctx.Request.Method == "POST")
+            {
+                var subject = JsonUtil.Obj(JsonUtil.Parse(raw)["subject"]);
+                var who = JsonUtil.Str(subject?["sub"]) ?? JsonUtil.Str(subject?["email"]) ?? "";
+                lock (SubjectCalls) SubjectCalls.Add((path.EndsWith("add", StringComparison.Ordinal), who));
+                ctx.Response.StatusCode = 204;
                 return;
             }
             if (path == "/jwks")

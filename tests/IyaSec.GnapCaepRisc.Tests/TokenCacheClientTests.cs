@@ -147,6 +147,53 @@ public partial class ClientTests
     }
 
     [Fact]
+    public void ARotationAnswerWithoutManageAndAShortLifetimeIsFollowedABoundedNumberOfTimes()
+    {
+        As.Reset();
+        As.RotateWithoutManage = true;
+        var gnap = ClientFor("httpsig");
+        var start = new Grant
+        {
+            AccessToken = "access-1", ExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000,
+            Manage = new Continuation { Uri = As.Base + "/token/grant-9", AccessToken = "manage-1" },
+        };
+        // The answer keeps manage-1 and expires in 30 s: the rotated grant is
+        // itself due, under the same manage token.
+        var first = Task.Run(() => gnap.EnsureFresh(start));
+        Assert.True(first.Wait(TimeSpan.FromSeconds(30)), "EnsureFresh did not return");
+        Assert.Equal("access-r1", first.Result.AccessToken);
+        Assert.Equal("manage-1", first.Result.Manage.AccessToken);
+        Assert.Equal(1, As.Rotations);
+        // The old grant again: followed through the memo to the grant it was
+        // rotated into, which is due and rotated once more; it returns.
+        var again = Task.Run(() => gnap.EnsureFresh(start));
+        Assert.True(again.Wait(TimeSpan.FromSeconds(30)), "EnsureFresh did not return");
+        Assert.InRange(As.Rotations, 1, 3);
+    }
+
+    [Fact]
+    public void ARevocationForgetsWhatGrantsWereRotatedInto()
+    {
+        As.Reset();
+        var gnap = ClientFor("httpsig");
+        var start = new Grant
+        {
+            AccessToken = "access-1", ExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000,
+            Manage = new Continuation { Uri = As.Base + "/token/grant-9", AccessToken = "manage-1" },
+            Continuation = new Continuation { Uri = As.Base + "/continue/grant-9", AccessToken = "continue-1" },
+        };
+        var next = gnap.EnsureFresh(start);
+        var memo = (IDictionary)typeof(GnapClient).GetField("rotated", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(gnap)!;
+        Assert.Equal(1, memo.Count);
+        gnap.Revoke(next.Continuation == null ? start : next);
+        Assert.Equal(0, memo.Count);
+        gnap.EnsureFresh(start);
+        Assert.Equal(1, memo.Count);
+        gnap.ForgetRotatedGrants();
+        Assert.Equal(0, memo.Count);
+    }
+
+    [Fact]
     public void Concurrency_a_rotation_in_flight_holds_up_no_other_grant()
     {
         As.Reset();

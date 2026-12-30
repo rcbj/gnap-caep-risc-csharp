@@ -291,6 +291,7 @@ public sealed class GnapClient
         CheckOrigin(grant.Continuation.Uri, "continue.uri");
         SignedJson("DELETE", grant.Continuation.Uri, null, grant.Continuation.AccessToken);
         RememberRevoked(grant.Continuation.Uri);
+        ForgetRotations();
     }
 
 #if IYA_PEP
@@ -343,28 +344,67 @@ public sealed class GnapClient
     /// </summary>
     public Grant EnsureFresh(Grant grant)
     {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (grant.ExpiresAt == null || grant.ExpiresAt.Value - now > 60000) return grant;
-        if (grant.Manage == null || string.IsNullOrEmpty(grant.Manage.Uri) || string.IsNullOrEmpty(grant.Manage.AccessToken)) return Rotate(grant);
-        var key = TokenCacheSlots.Session(pendingKeys, "manage\0" + grant.Manage.Uri + "\0" + grant.Manage.AccessToken);
-        Grant already = null;
+        // Iterative, and bounded: a grant is followed through the memo to what
+        // it was rotated into, never into an entry holding its own access
+        // token (a rotation answer without manage keeps the manage token, so
+        // the key also names the access token being replaced).
+        var current = grant;
+        for (var depth = 0; depth < MaxFollow; depth++)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (current.ExpiresAt == null || current.ExpiresAt.Value - now > 60000) return current;
+            if (current.Manage == null || string.IsNullOrEmpty(current.Manage.Uri) || string.IsNullOrEmpty(current.Manage.AccessToken)) return Rotate(current);
+            var key = RotationKey(current);
+            Grant already = null;
+            lock (rotated)
+            {
+                if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) already = memo.Next;
+            }
+            if (already != null)
+            {
+                if (already.AccessToken == current.AccessToken) return already;
+                current = already;
+                continue;
+            }
+            var held = current;
+            var mine = new Lazy<Grant>(() => RotateOnce(key, held), LazyThreadSafetyMode.ExecutionAndPublication);
+            var flight = rotating.GetOrAdd(key, mine);
+            try
+            {
+                // Whoever rotated, the result is the fresh grant: returned
+                // as it is, not rotated again.
+                return flight.Value;
+            }
+            finally
+            {
+                if (ReferenceEquals(flight, mine)) rotating.TryRemove(new KeyValuePair<string, Lazy<Grant>>(key, mine));
+            }
+        }
+        return current;
+    }
+
+    const int MaxFollow = 8;
+
+    string RotationKey(Grant grant) =>
+        TokenCacheSlots.Session(pendingKeys, "manage\0" + grant.Manage.Uri + "\0" + grant.Manage.AccessToken + "\0" + (grant.AccessToken ?? ""));
+
+    // Forgets what a grant was rotated into (on revocation, or when a Shared
+    // Signals event ends sessions), so a later EnsureFresh of a stale copy
+    // cannot hand back a grant that has been revoked.
+    internal void ForgetRotations()
+    {
         lock (rotated)
         {
-            if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) already = memo.Next;
-        }
-        if (already != null) return EnsureFresh(already);
-        var mine = new Lazy<Grant>(() => RotateOnce(key, grant), LazyThreadSafetyMode.ExecutionAndPublication);
-        var flight = rotating.GetOrAdd(key, mine);
-        try
-        {
-            var next = flight.Value;
-            return ReferenceEquals(flight, mine) ? next : EnsureFresh(next);
-        }
-        finally
-        {
-            if (ReferenceEquals(flight, mine)) rotating.TryRemove(new KeyValuePair<string, Lazy<Grant>>(key, mine));
+            rotated.Clear();
+            rotatedOrder.Clear();
         }
     }
+
+    /// <summary>
+    /// Forgets every grant this client remembers rotating, as on a revocation; a receiver calls
+    /// it when a Shared Signals event ends sessions.
+    /// </summary>
+    public void ForgetRotatedGrants() => ForgetRotations();
 
     // The one rotation of a manage token: a caller that joined late finds the
     // memo instead of rotating again.

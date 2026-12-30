@@ -311,6 +311,9 @@ public partial class ClientTests
         // A rotation presenting this manage token is answered only once Hold
         // is set; any other "manage-" token is accepted while it is set.
         public volatile string HeldToken;
+        // A rotation answer with no manage object and a short lifetime.
+        public volatile bool RotateWithoutManage;
+        public int Rotations;
         public readonly ManualResetEventSlim Hold = new(true);
         public readonly ManualResetEventSlim HeldEntered = new(false);
 
@@ -324,6 +327,8 @@ public partial class ClientTests
             lock (gate)
             {
                 Seen = new List<Seen>();
+                RotateWithoutManage = false;
+                Rotations = 0;
                 Connections = new HashSet<string>();
                 Foreign = false;
                 Bearer = false;
@@ -518,6 +523,15 @@ public partial class ClientTests
                 if (presented != "GNAP manage-1" && !(held != null && presented.StartsWith("GNAP manage-", StringComparison.Ordinal)))
                 {
                     await Write(ctx, 401, new JsonObject { ["error"] = "invalid_token" });
+                    return;
+                }
+                var rotation = Interlocked.Increment(ref Rotations);
+                if (RotateWithoutManage)
+                {
+                    await Write(ctx, 200, new JsonObject
+                    {
+                        ["access_token"] = new JsonObject { ["value"] = "access-r" + rotation, ["expires_in"] = 30 }
+                    });
                     return;
                 }
                 await Write(ctx, 200, new JsonObject
