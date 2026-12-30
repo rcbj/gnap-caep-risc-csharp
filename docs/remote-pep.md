@@ -226,7 +226,7 @@ The receiver tells the PEP how its stream is doing: `requested` when the deliver
 
 ## Operate it
 
-- **Health.** `EmbeddedPep.StatusView` reports `mode`, `registered`, `holdsPolicy`, `policyCount`, `eventsReceived`, `syncToken` and `lastError`. It holds no secret. `GET /live-status` includes that object under `pep` when a PEP is configured. `GET /pep-status` answers `{registered, mode, policy: {held}}` and is 401 without a session.
+- **Health.** `EmbeddedPep.StatusView` reports `mode`, `registered`, `holdsPolicy`, `policyCount`, `eventsReceived`, `syncToken` and `lastError`. It holds no secret. `GET /live-status` includes that object, and the count of heartbeats that succeeded (`heartbeats`), under `pep` when a PEP is configured. `GET /pep-status` answers `{registered, mode, policy: {held}}` and is 401 without a session.
 - **In the console.** The PEP appears under **Protocols → XACML → Remote PEPs** with its kind, application, mode and whether its stream carries policy-change events.
 - **Rotating the key.** Generate a new key, certify it with `issue-pep-credential`, and replace the file.
 - **Audit.** In `local` mode each decision can become an audit row in iya-sts. In `central` mode iya-sts records its own.
