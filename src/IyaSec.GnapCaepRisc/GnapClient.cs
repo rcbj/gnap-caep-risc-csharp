@@ -125,6 +125,8 @@ public sealed class GnapClient
     readonly Dictionary<string, (Grant Next, long At)> rotated = new(StringComparer.Ordinal);
     readonly Queue<string> rotatedOrder = new();
     const int RotatedMax = 1000;
+    // Raised by ForgetRotations, under the memo's lock.
+    long rotationGeneration;
     const long RotatedMs = 3_600_000;
     readonly Dictionary<string, byte> used = new();
     readonly LinkedList<string> revoked = new();
@@ -395,6 +397,9 @@ public sealed class GnapClient
     {
         lock (rotated)
         {
+            // A rotation in flight that started before this does not write
+            // its memo entry afterwards.
+            rotationGeneration++;
             rotated.Clear();
             rotatedOrder.Clear();
         }
@@ -411,13 +416,16 @@ public sealed class GnapClient
     Grant RotateOnce(string key, Grant grant)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long generation;
         lock (rotated)
         {
             if (rotated.TryGetValue(key, out var memo) && now - memo.At <= RotatedMs) return memo.Next;
+            generation = rotationGeneration;
         }
         var next = Rotate(grant);
         lock (rotated)
         {
+            if (generation != rotationGeneration) return next;
             if (!rotated.ContainsKey(key)) rotatedOrder.Enqueue(key);
             rotated[key] = (next, now);
             while (rotated.Count > RotatedMax && rotatedOrder.TryDequeue(out var oldest)) rotated.Remove(oldest);

@@ -21,6 +21,7 @@ public static class Sessions
             LocalId = localId,
             ExpiresAt = expiresAt,
             Person = person?.Sub,
+            // Person.Email is set only when the provider verified it.
             Email = person?.Email,
             IdpSession = person?.Sid
         };

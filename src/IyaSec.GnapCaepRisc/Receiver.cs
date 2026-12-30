@@ -237,34 +237,36 @@ public sealed class SignalsReceiver
 
     // One sender at a time: a caller that finds another sending leaves its
     // calls to that one, which drains until the queue is empty.
+    // One sender at a time; a second caller returns at once (Monitor.TryEnter).
+    // The sender sends what was queued when it started, then one more pass of
+    // what was queued meanwhile, so no caller is held by an endless stream;
+    // what is queued after that is sent by the next caller or poll.
     void SendSubjectCalls()
     {
-        while (true)
+        if (!Monitor.TryEnter(sendGate)) return;
+        try
         {
-            if (!Monitor.TryEnter(sendGate)) return;
-            try
+            for (var pass = 0; pass < 2; pass++)
             {
-                while (true)
+                int count;
+                lock (subjectLock) count = subjectCalls.Count;
+                if (count == 0) return;
+                for (var i = 0; i < count; i++)
                 {
                     (bool Add, TrackedSession Session) next;
                     lock (subjectLock)
                     {
-                        if (subjectCalls.Count == 0) break;
+                        if (subjectCalls.Count == 0) return;
                         next = subjectCalls.Dequeue();
                     }
                     if (next.Add) SubjectAdded(next.Session);
                     else SubjectGone(next.Session);
                 }
             }
-            finally
-            {
-                Monitor.Exit(sendGate);
-            }
-            // A call queued after the last look and before the release.
-            lock (subjectLock)
-            {
-                if (subjectCalls.Count == 0) return;
-            }
+        }
+        finally
+        {
+            Monitor.Exit(sendGate);
         }
     }
 
@@ -730,8 +732,8 @@ public sealed class SignalsReceiver
     }
 
     // An account-wide event naming only a provider session: every session of
-    // the people who own that provider session's sessions; the provider
-    // session's own sessions only when none has a known owner. Under mu.
+    // the people who own that provider session's sessions, and the provider
+    // session's own sessions (one with no known owner still ends). Under mu.
     List<string> OwnersOf(List<string> sessions)
     {
         var found = new List<string>();
@@ -746,7 +748,11 @@ public sealed class SignalsReceiver
                 if (seen.Add(theirs)) found.Add(theirs);
             }
         }
-        return owners.Count == 0 ? sessions : found;
+        foreach (var localId in sessions)
+        {
+            if (seen.Add(localId)) found.Add(localId);
+        }
+        return found;
     }
 
     static List<string> Audience(JsonNode value)

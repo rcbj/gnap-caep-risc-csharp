@@ -33,7 +33,7 @@ public partial class ClientTests
         var payload = new JsonObject
         {
             ["iss"] = issuer, ["aud"] = aud, ["sub"] = sub, ["exp"] = now + 600, ["iat"] = now,
-            ["email"] = sub + "@example.com", ["sid"] = "sess-1", ["name"] = "Ada"
+            ["email"] = sub + "@example.com", ["email_verified"] = true, ["sid"] = "sess-1", ["name"] = "Ada"
         };
         foreach (var entry in As.ClaimSnapshot()) payload[entry.Key] = entry.Value?.DeepClone();
         return TestCrypto.SignJws(new JsonObject { ["alg"] = "RS256", ["kid"] = "id1", ["typ"] = "JWT" }, payload, IdKey);

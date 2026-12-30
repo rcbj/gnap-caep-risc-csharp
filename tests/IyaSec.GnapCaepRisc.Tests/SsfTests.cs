@@ -15,7 +15,7 @@ namespace IyaSec.Gnap.Tests;
 
 public partial class SsfTests
 {
-    static readonly RSA Private = RSA.Create(2048);
+    internal static readonly RSA Private = RSA.Create(2048);
     static readonly RSA Other = RSA.Create(2048);
     static readonly JsonObject Jwk = TestCrypto.RsaJwk(Private, "k1");
 
@@ -200,6 +200,15 @@ public partial class SsfTests
         state.Deliver(Events.AccountDisabled, Sid("IDP-N1"), null, Private);
         receiver.PollOnce();
         Assert.Equal(new[] { "L-n1" }, ended);
+        receiver.PollOnce();
+        ended.Clear();
+        // A provider session shared by an owner and a session that named
+        // nobody: the owner's sessions and the ownerless one all end.
+        receiver.Track(new TrackedSession { LocalId = "L-m1", Person = "urn:uuid:hal", IdpSession = "IDP-M" });
+        receiver.Track(new TrackedSession { LocalId = "L-m2", IdpSession = "IDP-M" });
+        state.Deliver(Events.AccountDisabled, Sid("IDP-M"), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-h1", "L-m1", "L-m2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
         state.Stop();
     }
 

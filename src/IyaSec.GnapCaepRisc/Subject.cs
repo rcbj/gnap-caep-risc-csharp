@@ -15,6 +15,7 @@ public sealed class Person
     public string Iss { get; init; }
     public string Uid { get; init; }
     public bool HasUid { get; init; }
+    /// <summary>The <c>email</c> claim, only when <c>email_verified</c> is true (the raw claim stays in <see cref="Claims"/>).</summary>
     public string Email { get; init; }
     public string Name { get; init; }
     public string PreferredUsername { get; init; }
@@ -129,12 +130,23 @@ public static class Subjects
         return new Person
         {
             Sub = sub, Claims = claims, AssertionVerified = verified, Iss = iss, Uid = uid, HasUid = hasUid && uid != null || hasUid,
-            Email = JsonUtil.Str(claims["email"]), Name = JsonUtil.Str(claims["name"]),
+            Email = VerifiedEmail(claims), Name = JsonUtil.Str(claims["name"]),
             PreferredUsername = JsonUtil.Str(claims["preferred_username"]),
             Sid = JsonUtil.Str(claims["sid"]) ?? JsonUtil.Str(claims["session_id"]),
             Acr = JsonUtil.Str(claims["acr"]),
             Amr = JsonUtil.Arr(claims["amr"])?.Select(item => JsonUtil.Str(item) ?? item.ToJsonString()).ToList()
         };
+    }
+
+    // An address is used only when the provider says it verified it: a
+    // boolean true, or the string "true" some providers send.
+    internal static string VerifiedEmail(JsonObject claims)
+    {
+        var verified = claims?["email_verified"];
+        if (verified == null) return null;
+        var yes = verified.GetValueKind() == System.Text.Json.JsonValueKind.True ||
+            (verified.GetValueKind() == System.Text.Json.JsonValueKind.String && verified.GetValue<string>() == "true");
+        return yes ? JsonUtil.Str(claims["email"]) : null;
     }
 
     static JsonObject Find(JsonArray list, string format, string field)

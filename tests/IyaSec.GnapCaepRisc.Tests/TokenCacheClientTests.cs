@@ -194,6 +194,85 @@ public partial class ClientTests
     }
 
     [Fact]
+    public void AnEndingEventForgetsWhatGrantsWereRotatedIntoWhenTheReceiverHasTheClient()
+    {
+        As.Reset();
+        var gnap = ClientFor("httpsig");
+        gnap.EnsureFresh(new Grant
+        {
+            AccessToken = "access-1", ExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000,
+            Manage = new Continuation { Uri = As.Base + "/token/grant-9", AccessToken = "manage-1" },
+        });
+        var memo = (IDictionary)typeof(GnapClient).GetField("rotated", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(gnap)!;
+        Assert.Equal(1, memo.Count);
+        var state = SsfTests.TxState.Start();
+        try
+        {
+            var receiver = new SignalsReceiver(state.Base, (_, _) => { }, new ReceiverOpt
+            {
+                Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+                PollIntervalMs = 60000,
+                Log = new SsfTests.Quiet(),
+                Client = gnap,
+            });
+            receiver.Start();
+            receiver.Stop();
+            receiver.Track(new TrackedSession { LocalId = "L-r1", Person = "urn:uuid:rio", IdpSession = "IDP-R1" });
+            state.Deliver(Events.AccountDisabled, new JsonObject { ["format"] = "iss_sub", ["iss"] = state.Base, ["sub"] = "urn:uuid:rio" }, null, SsfTests.Private);
+            receiver.PollOnce();
+            Assert.Equal(0, memo.Count);
+        }
+        finally
+        {
+            state.Stop();
+        }
+    }
+
+    [Fact]
+    public void ARotationInFlightWhenTheMemoIsClearedDoesNotWriteItsEntry()
+    {
+        As.Reset();
+        var gnap = ClientFor("httpsig");
+        var memo = (IDictionary)typeof(GnapClient).GetField("rotated", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(gnap)!;
+        As.HeldToken = "manage-gen";
+        As.Hold.Reset();
+        As.HeldEntered.Reset();
+        var rotation = Task.Run(() => gnap.EnsureFresh(new Grant
+        {
+            AccessToken = "access-1", ExpiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000,
+            Manage = new Continuation { Uri = As.Base + "/token/grant-9", AccessToken = "manage-gen" },
+        }));
+        try
+        {
+            Assert.True(As.HeldEntered.Wait(TimeSpan.FromSeconds(30)));
+            gnap.ForgetRotatedGrants();
+        }
+        finally
+        {
+            As.Hold.Set();
+        }
+        Assert.NotNull(rotation.GetAwaiter().GetResult());
+        Assert.Equal(0, memo.Count);
+    }
+
+    [Fact]
+    public void AnEmailIsUsedOnlyWhenVerified()
+    {
+        Person Of(JsonNode verified)
+        {
+            var claims = new JsonObject { ["email"] = "Vi@example.com" };
+            if (verified != null) claims["email_verified"] = verified;
+            return new Person { Sub = "urn:uuid:vi", Email = Subjects.VerifiedEmail(claims), Claims = claims };
+        }
+        Assert.Equal("Vi@example.com", Of(true).Email);
+        Assert.Equal("Vi@example.com", Of("true").Email);
+        Assert.Null(Of(false).Email);
+        Assert.Null(Of(null).Email);
+        Assert.Null(Sessions.FromPerson("L-v1", Of(false), null).Email);
+        Assert.Equal("Vi@example.com", Sessions.FromPerson("L-v2", Of(true), null).Email);
+    }
+
+    [Fact]
     public void Concurrency_a_rotation_in_flight_holds_up_no_other_grant()
     {
         As.Reset();

@@ -50,7 +50,11 @@ The library never changes the host process by itself. `TokenCacheHardening.Disab
 
 **Rotation is followed, not repeated.** `EnsureFresh` follows a grant through the grants it was rotated into, keyed by its manage URI, manage token and access token (an answer without `manage` keeps the manage token), never into one holding its own access token, and at most eight steps. The memo is forgotten on `Revoke`, by `ForgetRotatedGrants()`, and, when the receiver is given the client (`ReceiverOpt.Client`), whenever an event ends sessions.
 
-**Subject calls are ordered.** `Track`, `Untrack` and an event that ends sessions queue their Add/Remove Subject calls under one lock, and one sender sends them in order, each decided against the sessions tracked when it is sent, so a Remove is never sent while the person has a tracked session.
+**Subject calls are ordered.** `Track`, `Untrack` and an event that ends sessions queue their Add/Remove Subject calls under one lock, and one sender sends them in order, each decided against the sessions tracked when it is sent, so a Remove is never sent while the person has a tracked session. The sender sends what was queued when it started and one more pass; a second caller never waits behind it.
+
+**An email is used for matching only when verified.** A person's `Email`, and so the address a tracked session can be found by, is the `email` claim only when `email_verified` is true.
+
+**An account-wide event that names only a provider session** ends every session of the people who own that provider session's sessions, and that provider session's own sessions. Only session-revoked narrows to the session it names.
 
 **An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and only that provider session's sessions when none has a known owner. Only session-revoked narrows to the session.
 
