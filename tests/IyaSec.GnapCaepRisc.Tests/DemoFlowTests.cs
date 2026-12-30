@@ -49,7 +49,9 @@ public partial class ClientTests
                 ["permitCacheMs"] = 0,
                 ["timeoutMs"] = 2000,
                 ["pollIntervalMs"] = 60000,
-                ["heartbeatIntervalMs"] = 60000,
+                // The PEP's smallest interval: Ready waits for a heartbeat that
+                // succeeded, and one that did not is retried well within its wait.
+                ["heartbeatIntervalMs"] = 1000,
                 ["fallbackPollMs"] = 60000,
             };
             demo = DemoProcess.Start(config);
@@ -157,12 +159,24 @@ public partial class ClientTests
                 var held = pep.TryGetProperty("holdsPolicy", out var bit) && bit.ValueKind == JsonValueKind.True;
                 var count = pep.TryGetProperty("policyCount", out var policies) ? Number(policies) : -1;
                 var err = Text(pep, "lastError");
-                detail = "holdsPolicy=" + held + " policyCount=" + count + " lastError=" + err + " receiver=" + receiver;
-                if (held && count == 1 && err.Length == 0 && receiver.Contains("polling", StringComparison.Ordinal)) return;
+                // live-status carries no heartbeat count here; the PEP tab draws it.
+                var tab = await demo.Send("GET", "/?tab=pep", browser);
+                var beats = Heartbeats(tab.Body);
+                detail = "holdsPolicy=" + held + " policyCount=" + count + " heartbeats=" + beats + " lastError=" + err + " receiver=" + receiver;
+                // Ready is a heartbeat that SUCCEEDED and no problem left after it, not
+                // the first heartbeat's outcome: one that timed out is retried at the
+                // next interval, and lastError clears when one succeeds.
+                if (held && count == 1 && beats >= 1 && err.Length == 0 && receiver.Contains("polling", StringComparison.Ordinal)) return;
             }
             await Task.Delay(100);
         }
         Assert.Fail(detail);
+    }
+
+    static int Heartbeats(string html)
+    {
+        var found = System.Text.RegularExpressions.Regex.Match(html, "<th>Heartbeats</th><td>([0-9]+) ");
+        return found.Success ? int.Parse(found.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : 0;
     }
 
     static async Task<string> UntilLog(DemoProcess demo, Browser browser)
@@ -276,7 +290,10 @@ sealed class OrdersPdp : IDisposable
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch { return; }
-            ThreadPool.QueueUserWorkItem(_ => Handle(ctx));
+            // A thread of its own per request, never the shared pool: other test
+            // classes in this process block pool threads, and a queued answer
+            // could outlast the PEP's timeout.
+            new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
         }
     }
 
@@ -423,7 +440,10 @@ sealed class VerificationTx : IDisposable
             HttpListenerContext ctx;
             try { ctx = listener.GetContext(); }
             catch { return; }
-            ThreadPool.QueueUserWorkItem(_ => Handle(ctx));
+            // A thread of its own per request, never the shared pool: other test
+            // classes in this process block pool threads, and a queued answer
+            // could outlast the PEP's timeout.
+            new Thread(() => Handle(ctx)) { IsBackground = true }.Start();
         }
     }
 
