@@ -8,7 +8,9 @@ clustering off and no request workers, unless IYA_STS_URL is already set
 (IYA_STS_IMAGE starts a fresh container from that image instead of cloning and
 building main). Registers the demo, signs in through it, emits a
 credential-change and a session-revoked event, and requires the demo's
-/live-status to show both. The second one also ends the local session.
+/live-status to show both, then emits RISC account-disabled for the test
+account (risc.subjectFormat iss_sub: the person's sub, which the demo indexes
+as the ID token's sub) and requires it to end the local session.
 
 --pep (or LIVE_PEP=1) has the install script set the embedded PEP up in central
 mode, checks /orders/42 and /attribute-protected, then runs the same image with
@@ -66,6 +68,8 @@ STS_REPO = "https://github.com/rcbj/iya-sts.git"
 CAEP = "https://schemas.openid.net/secevent/caep/event-type/"
 CREDENTIAL_CHANGE = CAEP + "credential-change"
 SESSION_REVOKED = CAEP + "session-revoked"
+RISC = "https://schemas.openid.net/secevent/risc/event-type/"
+ACCOUNT_DISABLED = RISC + "account-disabled"
 FORBIDDEN_PORTS = {3000, 8081, *range(18481, 18496)}
 PROTECTED_CONTAINERS = {"iya-sts-live-main", "iya-sts-live-probe"}
 
@@ -592,6 +596,21 @@ def emit(client, sts_origin, token, session_id, event_type):
     print(f"emitted {event_type}: {message or json.dumps(parsed)[:200]}", flush=True)
 
 
+def emit_risc(client, sts_origin, token, username, event_type):
+    # iya-sts names a RISC account subject in risc.subjectFormat, iss_sub by
+    # default: the person's sub, which is the person the demo indexes.
+    status, parsed = admin_json(client, sts_origin, token, "POST", "/admin-api/risc/emit", {
+        "account_id": username,
+        "type": event_type,
+    })
+    if status != 200 or parsed.get("ok") is False:
+        raise RuntimeError(f"emitting RISC {event_type} answered {status}: {json.dumps(parsed)[:500]}")
+    message = str(parsed.get("message") or "")
+    if "Nothing was sent" in message:
+        raise RuntimeError(f"emitting RISC {event_type} reached no stream: {message}")
+    print(f"emitted RISC {event_type}: {message or json.dumps(parsed)[:200]}", flush=True)
+
+
 def wait_for(driver, predicate, what):
     deadline = time.time() + 30
     last = None
@@ -983,12 +1002,22 @@ def main():
             "credential-change while still signed in",
         )
         emit(client, sts_origin, token, session_id, "session-revoked")
+        # The session-revoked names the sign-on session, which the demo may not
+        # have indexed: it is required to be received, not to end anything.
+        wait_for(
+            driver,
+            lambda row: any(item.get("type") == SESSION_REVOKED for item in row.get("events") or []),
+            "session-revoked to be received",
+        )
+        # A matched ending event: account-disabled names the person the demo
+        # indexed, so the receiver ends the session.
+        emit_risc(client, sts_origin, token, username, "account-disabled")
         finished = wait_for(
             driver,
             lambda row: row.get("signedIn") is False and any(
-                item.get("type") == SESSION_REVOKED for item in row.get("events") or []
+                item.get("type") == ACCOUNT_DISABLED for item in row.get("events") or []
             ),
-            "session-revoked to end the local session",
+            "account-disabled to end the local session",
         )
         result = {
             "ok": True,
@@ -998,7 +1027,7 @@ def main():
         }
         if pep:
             pep_result["central"] = central
-            # An unacknowledged session-revoked SET must not be redelivered onto the local sign-in.
+            # An unacknowledged session-revoked or account-disabled SET must not be redelivered onto the local sign-in.
             time.sleep(5)
             run_demo(image, demo_name, demo_port, demo_origin, mounts,
                      env={"GNAP_CONFIG": "/app/demo/" + PEP_LOCAL_CONFIG})

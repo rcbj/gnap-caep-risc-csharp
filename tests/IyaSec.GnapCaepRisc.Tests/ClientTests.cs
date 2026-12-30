@@ -33,7 +33,7 @@ public partial class ClientTests
         var payload = new JsonObject
         {
             ["iss"] = issuer, ["aud"] = aud, ["sub"] = sub, ["exp"] = now + 600, ["iat"] = now,
-            ["email"] = sub + "@example.com", ["sid"] = "sess-1", ["name"] = "Ada"
+            ["email"] = sub + "@example.com", ["email_verified"] = true, ["sid"] = "sess-1", ["name"] = "Ada"
         };
         foreach (var entry in As.ClaimSnapshot()) payload[entry.Key] = entry.Value?.DeepClone();
         return TestCrypto.SignJws(new JsonObject { ["alg"] = "RS256", ["kid"] = "id1", ["typ"] = "JWT" }, payload, IdKey);
@@ -308,6 +308,14 @@ public partial class ClientTests
         }
 
         public readonly JsonObject ClaimExtras = new();
+        // A rotation presenting this manage token is answered only once Hold
+        // is set; any other "manage-" token is accepted while it is set.
+        public volatile string HeldToken;
+        // A rotation answer with no manage object and a short lifetime.
+        public volatile bool RotateWithoutManage;
+        public int Rotations;
+        public readonly ManualResetEventSlim Hold = new(true);
+        public readonly ManualResetEventSlim HeldEntered = new(false);
 
         public JsonObject ClaimSnapshot()
         {
@@ -319,6 +327,8 @@ public partial class ClientTests
             lock (gate)
             {
                 Seen = new List<Seen>();
+                RotateWithoutManage = false;
+                Rotations = 0;
                 Connections = new HashSet<string>();
                 Foreign = false;
                 Bearer = false;
@@ -490,7 +500,9 @@ public partial class ClientTests
                     ["access_token"] = token,
                     ["continue"] = new JsonObject
                     {
-                        ["uri"] = Base + "/continue/grant-9",
+                        // A grant id of its own for each "as:<name>" sign-in, so
+                        // the receiver tracks each person's session apart.
+                        ["uri"] = Base + "/continue/" + (interactRef.StartsWith("as:", StringComparison.Ordinal) ? "grant-" + sub : "grant-9"),
                         ["access_token"] = new JsonObject { ["value"] = "cont-next" }
                     },
                     ["subject"] = new JsonObject
@@ -503,9 +515,25 @@ public partial class ClientTests
             }
             if (path == "/token/grant-9" && ctx.Request.Method == "POST")
             {
-                if (ctx.Request.Headers.Authorization.ToString() != "GNAP manage-1")
+                var presented = ctx.Request.Headers.Authorization.ToString();
+                var held = HeldToken;
+                if (held != null && presented == "GNAP " + held)
+                {
+                    HeldEntered.Set();
+                    Hold.Wait(TimeSpan.FromSeconds(30));
+                }
+                if (presented != "GNAP manage-1" && !(held != null && presented.StartsWith("GNAP manage-", StringComparison.Ordinal)))
                 {
                     await Write(ctx, 401, new JsonObject { ["error"] = "invalid_token" });
+                    return;
+                }
+                var rotation = Interlocked.Increment(ref Rotations);
+                if (RotateWithoutManage)
+                {
+                    await Write(ctx, 200, new JsonObject
+                    {
+                        ["access_token"] = new JsonObject { ["value"] = "access-r" + rotation, ["expires_in"] = 30 }
+                    });
                     return;
                 }
                 await Write(ctx, 200, new JsonObject
