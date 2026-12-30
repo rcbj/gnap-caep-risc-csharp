@@ -78,7 +78,8 @@ public partial class ClientTests
         Together(Users, k =>
         {
             var result = gnap.RequestGrant();
-            var nonce = result.Pending.ClientNonce;
+            // The stub names the client nonce at the end of its interaction URL.
+            var nonce = Uri.UnescapeDataString(result.RedirectUrl[(result.RedirectUrl.LastIndexOf('/') + 1)..]);
             started[k] = (result.Pending.Id, FinishHash(nonce, "ref-user-" + k), "ref-user-" + k);
         });
         Assert.Equal(Users, started.Select(s => s.Id).Distinct().Count());

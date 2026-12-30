@@ -3,7 +3,6 @@
 
 using System.Text;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 
 namespace IyaSec.Gnap;
 
@@ -18,7 +17,6 @@ public static class JwsVerify
     /// <summary>The algorithms this client verifies and the JWK kty each needs (<see cref="SignatureAlgorithms.Jws"/>).</summary>
     static readonly (string Alg, string Kty)[] Algs =
         SignatureAlgorithms.Jws.Select(alg => (alg, SignatureAlgorithms.JwsKeyType(alg))).ToArray();
-    static readonly Regex B64 = new(@"^[A-Za-z0-9_-]*$", RegexOptions.Compiled);
 
     public static VerifiedJws Compact(string token, IReadOnlyList<JsonObject> keys)
     {
@@ -59,19 +57,18 @@ public static class JwsVerify
         if (candidates.Count == 0)
             throw new GnapException("signature", "no " + spec.Kty + " signing key" + (kid == null ? "" : " with kid " + kid) + " was published");
         var signature = Strict(parts[2], "signature");
-        var data = Encoding.ASCII.GetBytes(parts[0] + "." + parts[1]);
+        // The key rules stay here and in SignatureAlgorithms.JwkFits, above both providers; each
+        // candidate that passes them goes, in order, to JsonWebTokenHandler (JoseProviders, AlgorithmTable).
         foreach (var jwk in candidates)
         {
-            try { if (Keys.Verify(jwk, alg, data, signature)) return new VerifiedJws { Header = header, Payload = payload }; }
-            catch (GnapException) { }
+            Func<string, string?> member = name => JsonUtil.Str(jwk[name]);
+            if (SignatureAlgorithms.JwkFits(alg, member, signature) && JoseProviders.VerifyCompact(token!, alg, new[] { member }) >= 0)
+                return new VerifiedJws { Header = header, Payload = payload };
         }
         throw new GnapException("signature", "the token's signature does not verify against the published keys");
     }
 
-    static byte[] Strict(string value, string what)
-    {
-        if (value == null || !B64.IsMatch(value)) throw new GnapException("signature", "the JWS " + what + " is not base64url");
-        try { return JsonUtil.B64UrlDecode(value); }
-        catch { throw new GnapException("signature", "the JWS " + what + " is not base64url"); }
-    }
+    /// <summary>Strict base64url (RFC 7515 section 2): the URL-safe alphabet, no padding, and zero unused bits.</summary>
+    static byte[] Strict(string value, string what) =>
+        SignatureAlgorithms.B64Url(value) ?? throw new GnapException("signature", "the JWS " + what + " is not base64url");
 }

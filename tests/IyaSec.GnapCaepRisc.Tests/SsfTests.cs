@@ -15,7 +15,7 @@ namespace IyaSec.Gnap.Tests;
 
 public partial class SsfTests
 {
-    static readonly RSA Private = RSA.Create(2048);
+    internal static readonly RSA Private = RSA.Create(2048);
     static readonly RSA Other = RSA.Create(2048);
     static readonly JsonObject Jwk = TestCrypto.RsaJwk(Private, "k1");
 
@@ -58,6 +58,182 @@ public partial class SsfTests
         var email = Events.SubjectOf(JsonNode.Parse("""{"format":"email","email":"A@x.com"}"""), "https://i");
         Assert.Equal("A@x.com", email["email"]);
         Assert.Single(email);
+    }
+
+    [Fact]
+    public void AnAccountWideEventWithASessionInItsSubjectEndsEverySessionOfThePerson()
+    {
+        var state = TxState.Start();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(state.Base, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-d1", Person = "urn:uuid:dora", Email = "dora@example.com", IdpSession = "IDP-D1" });
+        receiver.Track(new TrackedSession { LocalId = "L-d2", Person = "urn:uuid:dora", Email = "dora@example.com", IdpSession = "IDP-D2" });
+        receiver.Track(new TrackedSession { LocalId = "L-e1", Person = "urn:uuid:eve", Email = "eve@example.com", IdpSession = "IDP-E1" });
+        JsonObject Complex() => JsonNode.Parse("""
+        {"format":"complex","user":{"format":"iss_sub","sub":"urn:uuid:dora"},"session":{"format":"opaque","id":"IDP-D1"}}
+        """).AsObject();
+        // session-revoked narrows to the session it names...
+        state.Deliver(Events.SessionRevoked, Complex(), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1" }, ended);
+        // Acknowledged, so it is not delivered again.
+        receiver.PollOnce();
+        receiver.Track(new TrackedSession { LocalId = "L-d1", Person = "urn:uuid:dora", Email = "dora@example.com", IdpSession = "IDP-D1" });
+        ended.Clear();
+        // ...an account-wide event does not, though its subject names one session.
+        state.Deliver(Events.AccountDisabled, Complex(), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-d1", "L-d2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        state.Stop();
+    }
+
+    [Fact]
+    public void TheSessionsEndBeforeTheCallbackAndAThrowingCallbackStillAcknowledges()
+    {
+        var state = TxState.Start();
+        var calls = 0;
+        var receiver = new SignalsReceiver(state.Base, (_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            throw new InvalidOperationException("the application failed");
+        }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-f1", Person = "urn:uuid:fred", Email = "fred@example.com", IdpSession = "IDP-F1" });
+        JsonObject Fred() => JsonNode.Parse("""{"format":"iss_sub","sub":"urn:uuid:fred"}""").AsObject();
+        state.Deliver(Events.AccountDisabled, Fred(), null, Private);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        receiver.PollOnce();
+        // Called once: the SET was acknowledged, not delivered again.
+        Assert.Equal(1, calls);
+        // And the session was ended by the library: a second event finds none.
+        state.Deliver(Events.AccountDisabled, Fred(), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(1, calls);
+        state.Stop();
+    }
+
+    [Fact]
+    public void Concurrency_a_remove_subject_is_never_sent_after_the_add_of_a_live_session()
+    {
+        var state = TxState.Start();
+        state.PublishSubjects = true;
+        var receiver = new SignalsReceiver(state.Base, (_, _) => { }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        try
+        {
+            for (var round = 0; round < 50; round++)
+            {
+                var person = "urn:uuid:jo" + round;
+                receiver.Track(new TrackedSession { LocalId = "L-" + round + "-1", Person = person, IdpSession = "I1" });
+                using var barrier = new Barrier(2);
+                var untrack = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    receiver.Untrack("L-" + round + "-1");
+                });
+                var track = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    receiver.Track(new TrackedSession { LocalId = "L-" + round + "-2", Person = person, IdpSession = "I2" });
+                });
+                untrack.Start();
+                track.Start();
+                untrack.Join();
+                track.Join();
+                receiver.PollOnce();
+                List<(bool Add, string Who)> calls;
+                lock (state.SubjectCalls) calls = state.SubjectCalls.Where(call => call.Who == person).ToList();
+                Assert.NotEmpty(calls);
+                Assert.True(calls[^1].Add, "round " + round + ": Remove Subject sent after the Add of a live session");
+            }
+        }
+        finally
+        {
+            receiver.Stop();
+            state.Stop();
+        }
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingOnlyAProviderSessionEndsEverySessionOfItsOwner()
+    {
+        var state = TxState.Start();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(state.Base, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-g1", Person = "urn:uuid:gil", IdpSession = "IDP-G1" });
+        receiver.Track(new TrackedSession { LocalId = "L-g2", Person = "urn:uuid:gil", IdpSession = "IDP-G2" });
+        receiver.Track(new TrackedSession { LocalId = "L-h1", Person = "urn:uuid:hal", IdpSession = "IDP-H1" });
+        receiver.Track(new TrackedSession { LocalId = "L-n1", IdpSession = "IDP-N1" });
+        JsonObject Sid(string id) => new() { ["format"] = "complex", ["session"] = new JsonObject { ["format"] = "opaque", ["id"] = id } };
+        state.Deliver(Events.AccountDisabled, Sid("IDP-G1"), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-g1", "L-g2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        receiver.PollOnce();
+        ended.Clear();
+        // No known owner: the provider session's own sessions.
+        state.Deliver(Events.AccountDisabled, Sid("IDP-N1"), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-n1" }, ended);
+        receiver.PollOnce();
+        ended.Clear();
+        // A provider session shared by an owner and a session that named
+        // nobody: the owner's sessions and the ownerless one all end.
+        receiver.Track(new TrackedSession { LocalId = "L-m1", Person = "urn:uuid:hal", IdpSession = "IDP-M" });
+        receiver.Track(new TrackedSession { LocalId = "L-m2", IdpSession = "IDP-M" });
+        state.Deliver(Events.AccountDisabled, Sid("IDP-M"), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(new[] { "L-h1", "L-m1", "L-m2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        state.Stop();
+    }
+
+    [Fact]
+    public void AnAccountWideEventNamingABareOpaqueIdEndsThatPersonsSessions()
+    {
+        var state = TxState.Start();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(state.Base, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-p1", Person = "urn:uuid:pia", IdpSession = "urn:uuid:other" });
+        receiver.Track(new TrackedSession { LocalId = "L-p2", Person = "urn:uuid:pia", IdpSession = "IDP-P2" });
+        receiver.Track(new TrackedSession { LocalId = "L-q1", Person = "urn:uuid:quinn", IdpSession = "urn:uuid:pia" });
+        Assert.Equal("urn:uuid:pia", Events.SubjectOf(JsonNode.Parse("""{"format":"opaque","id":"urn:uuid:pia"}"""), state.Base)["person"]);
+        state.Deliver(Events.AccountDisabled, new JsonObject { ["format"] = "opaque", ["id"] = "urn:uuid:pia" }, null, Private);
+        receiver.PollOnce();
+        // The person's sessions, and not a session whose provider id is that value.
+        Assert.Equal(new[] { "L-p1", "L-p2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        state.Stop();
     }
 
     [Fact]
@@ -217,6 +393,8 @@ public partial class SsfTests
         public int Unauthorized;
         public List<string> Acked = new();
         public Dictionary<string, Dictionary<string, string>> Errs = new();
+        public volatile bool PublishSubjects;
+        public readonly List<(bool Add, string Who)> SubjectCalls = new();
         readonly List<TxItem> queue = new();
         readonly object gate = new();
         WebApplication app;
@@ -283,8 +461,18 @@ public partial class SsfTests
                     ["jwks_uri"] = Base + "/jwks",
                     ["configuration_endpoint"] = Base + "/ssf/stream",
                     ["verification_endpoint"] = Base + "/ssf/verify",
-                    ["delivery_methods_supported"] = new JsonArray("urn:ietf:rfc:8936")
+                    ["delivery_methods_supported"] = new JsonArray("urn:ietf:rfc:8936"),
+                    ["add_subject_endpoint"] = PublishSubjects ? Base + "/ssf/subjects:add" : null,
+                    ["remove_subject_endpoint"] = PublishSubjects ? Base + "/ssf/subjects:remove" : null,
                 });
+                return;
+            }
+            if (path.StartsWith("/ssf/subjects:", StringComparison.Ordinal) && ctx.Request.Method == "POST")
+            {
+                var subject = JsonUtil.Obj(JsonUtil.Parse(raw)["subject"]);
+                var who = JsonUtil.Str(subject?["sub"]) ?? JsonUtil.Str(subject?["email"]) ?? "";
+                lock (SubjectCalls) SubjectCalls.Add((path.EndsWith("add", StringComparison.Ordinal), who));
+                ctx.Response.StatusCode = 204;
                 return;
             }
             if (path == "/jwks")

@@ -15,7 +15,10 @@ public sealed class Person
     public string Iss { get; init; }
     public string Uid { get; init; }
     public bool HasUid { get; init; }
+    /// <summary>The <c>email</c> claim, as sent.</summary>
     public string Email { get; init; }
+    /// <summary>The <c>email</c> claim only when <c>email_verified</c> is the boolean true; what a tracked session is found by.</summary>
+    public string VerifiedEmail => Subjects.VerifiedEmail(Claims);
     public string Name { get; init; }
     public string PreferredUsername { get; init; }
     public string Sid { get; init; }
@@ -135,6 +138,15 @@ public static class Subjects
             Acr = JsonUtil.Str(claims["acr"]),
             Amr = JsonUtil.Arr(claims["amr"])?.Select(item => JsonUtil.Str(item) ?? item.ToJsonString()).ToList()
         };
+    }
+
+    // An address is used only when the provider says it verified it: the
+    // boolean true, and nothing else (not the string "true").
+    internal static string VerifiedEmail(JsonObject claims)
+    {
+        var verified = claims?["email_verified"];
+        if (verified == null || verified.GetValueKind() != System.Text.Json.JsonValueKind.True) return null;
+        return JsonUtil.Str(claims["email"]);
     }
 
     static JsonObject Find(JsonArray list, string format, string field)

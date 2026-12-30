@@ -21,7 +21,8 @@ public static class Sessions
             LocalId = localId,
             ExpiresAt = expiresAt,
             Person = person?.Sub,
-            Email = person?.Email,
+            // Found by an address only when the provider verified it.
+            Email = person?.VerifiedEmail,
             IdpSession = person?.Sid
         };
     }
