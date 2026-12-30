@@ -500,7 +500,9 @@ public partial class ClientTests
                     ["access_token"] = token,
                     ["continue"] = new JsonObject
                     {
-                        ["uri"] = Base + "/continue/grant-9",
+                        // A grant id of its own for each "as:<name>" sign-in, so
+                        // the receiver tracks each person's session apart.
+                        ["uri"] = Base + "/continue/" + (interactRef.StartsWith("as:", StringComparison.Ordinal) ? "grant-" + sub : "grant-9"),
                         ["access_token"] = new JsonObject { ["value"] = "cont-next" }
                     },
                     ["subject"] = new JsonObject
