@@ -67,7 +67,7 @@ public partial class ClientTests
     }
 
     [Fact]
-    public async Task Concurrency_demo_builds_one_receiver_polls_as_the_application_and_ends_only_the_named_session()
+    public async Task Concurrency_demo_builds_one_receiver_polls_as_the_application_and_ends_only_the_named_persons_session()
     {
         As.Reset();
         var tx = SsfTests.TxState.Start();
@@ -83,15 +83,21 @@ public partial class ClientTests
             Assert.Equal(1, tx.Streams);
             Assert.Equal("GNAP app-token", tx.Authorization);
             // A session-revoked naming member-3 by a session id the grant
-            // never carried ends member-3's session and nobody else's; one
-            // naming someone not signed in here ends nothing.
+            // never carried matches no tracked session and ends nothing.
             tx.Deliver(Events.SessionRevoked, JsonNode.Parse("""
             {"format":"complex","user":{"format":"iss_sub","sub":"member-3"},"session":{"format":"opaque","id":"never-seen"}}
             """)!.AsObject(), null, null);
-            tx.Deliver(Events.SessionRevoked, JsonNode.Parse("""
-            {"format":"complex","user":{"format":"iss_sub","sub":"nobody"},"session":{"format":"opaque","id":"never-seen-either"}}
+            await DemoProcess.Until(() => tx.AckedCount() >= 1);
+            for (var k = 0; k < Users; k++) Assert.True(await demo.SignedIn(browsers[k]), "member-" + k + " was signed out");
+            // An account-disabled naming member-3 ends member-3's session and
+            // nobody else's; one naming someone not signed in here ends nothing.
+            tx.Deliver(Events.AccountDisabled, JsonNode.Parse("""
+            {"format":"iss_sub","sub":"member-3"}
             """)!.AsObject(), null, null);
-            await DemoProcess.Until(() => tx.AckedCount() >= 2);
+            tx.Deliver(Events.AccountDisabled, JsonNode.Parse("""
+            {"format":"iss_sub","sub":"nobody"}
+            """)!.AsObject(), null, null);
+            await DemoProcess.Until(() => tx.AckedCount() >= 3);
             await DemoProcess.Until(async () => !await demo.SignedIn(browsers[3]));
             for (var k = 0; k < Users; k++)
                 if (k != 3) Assert.True(await demo.SignedIn(browsers[k]), "member-" + k + " was signed out");
