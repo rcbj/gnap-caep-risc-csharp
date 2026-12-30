@@ -95,6 +95,38 @@ public partial class SsfTests
     }
 
     [Fact]
+    public void TheSessionsEndBeforeTheCallbackAndAThrowingCallbackStillAcknowledges()
+    {
+        var state = TxState.Start();
+        var calls = 0;
+        var receiver = new SignalsReceiver(state.Base, (_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            throw new InvalidOperationException("the application failed");
+        }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-f1", Person = "urn:uuid:fred", Email = "fred@example.com", IdpSession = "IDP-F1" });
+        JsonObject Fred() => JsonNode.Parse("""{"format":"iss_sub","sub":"urn:uuid:fred"}""").AsObject();
+        state.Deliver(Events.AccountDisabled, Fred(), null, Private);
+        receiver.PollOnce();
+        receiver.PollOnce();
+        receiver.PollOnce();
+        // Called once: the SET was acknowledged, not delivered again.
+        Assert.Equal(1, calls);
+        // And the session was ended by the library: a second event finds none.
+        state.Deliver(Events.AccountDisabled, Fred(), null, Private);
+        receiver.PollOnce();
+        Assert.Equal(1, calls);
+        state.Stop();
+    }
+
+    [Fact]
     public void PollsWithTheGnapTokenAndAcknowledges()
     {
         var state = TxState.Start();

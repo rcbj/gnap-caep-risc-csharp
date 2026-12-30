@@ -590,25 +590,24 @@ public sealed class SignalsReceiver
             if (JsonUtil.TryNumber(payload["iat"], out var iat)) signal.Iat = iat;
             if (ends)
             {
+                // The library's own removals first, so the sessions end
+                // whatever the application's callback does; a callback that
+                // throws is logged, and the SET is still acknowledged.
+                var gone = new List<TrackedSession>();
+                lock (mu)
+                {
+                    foreach (var localId in sessions)
+                    {
+                        var one = index.Get(localId);
+                        if (one != null) gone.Add(one);
+                        index.Remove(localId);
+                    }
+                }
+                foreach (var one in gone) SubjectGone(one);
                 try { onEnd(sessions, signal); }
                 catch (Exception err)
                 {
-                    log.Error("ssf: onEndSessions threw for " + pair.Key + " (SET " + jti + " is still acknowledged): " + err.Message);
-                    signal.Ended = false;
-                }
-                if (signal.Ended)
-                {
-                    var gone = new List<TrackedSession>();
-                    lock (mu)
-                    {
-                        foreach (var localId in sessions)
-                        {
-                            var one = index.Get(localId);
-                            if (one != null) gone.Add(one);
-                            index.Remove(localId);
-                        }
-                    }
-                    foreach (var one in gone) SubjectGone(one);
+                    log.Error("ssf: onEndSessions threw for " + pair.Key + " (the sessions are ended and SET " + jti + " is still acknowledged): " + err.Message);
                 }
             }
             List<Action<SignalEvent>> called;
