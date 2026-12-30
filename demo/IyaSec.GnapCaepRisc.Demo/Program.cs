@@ -188,54 +188,16 @@ sealed class DemoApp
         }
     }
 
-    // Records an accepted event for /live-status; every signed-in user sees the list. A session-revoked
-    // event that ended no tracked session (it can name the sign-on session by an id the grant did not
-    // carry) ends the local sessions of the PERSON or email it names, and nobody else's.
+    // Records an accepted event for /live-status; every signed-in user sees the list. Which sessions
+    // an event ends is the receiver's decision alone: a session-revoked that matched no tracked
+    // session ends nothing here.
     void Remember(SignalEvent signal)
     {
-        var ended = new List<(Person Person, Grant Grant)>();
-        SignalsReceiver current;
         lock (gate)
         {
             liveEvents.Add((signal.Type, signal.Jti));
             if (liveEvents.Count > 100) liveEvents.RemoveRange(0, liveEvents.Count - 100);
-            if (!signal.Ended)
-            {
-                foreach (var local in UnmatchedRevocation(signal, sessions.Select(pair => (pair.Key, pair.Value.Person))))
-                {
-                    ended.Add(sessions[local]);
-                    sessions.Remove(local);
-                }
-            }
-            current = receiver;
         }
-        foreach (var (person, grant) in ended)
-        {
-            var tracked = TrackedId(grant, person);
-            if (current != null && tracked != "") current.Untrack(tracked);
-            try { Client().Revoke(grant); }
-            catch (Exception err) { Console.WriteLine("revoke: " + err.Message); }
-        }
-    }
-
-    // The local sessions a session-revoked that matched no tracked session is about: those of the
-    // person (sub) or email the event's subject names. An event that names neither, or names someone
-    // not signed in here, ends nothing.
-    static List<string> UnmatchedRevocation(SignalEvent signal, IEnumerable<(string Local, Person Person)> sessions)
-    {
-        var found = new List<string>();
-        if (signal.Type != Events.SessionRevoked || (signal.Sessions?.Count ?? 0) > 0) return found;
-        string person = null, email = null;
-        signal.Subject?.TryGetValue("person", out person);
-        signal.Subject?.TryGetValue("email", out email);
-        if (string.IsNullOrEmpty(person) && string.IsNullOrEmpty(email)) return found;
-        foreach (var (local, who) in sessions)
-        {
-            var samePerson = !string.IsNullOrEmpty(person) && who?.Sub == person;
-            var sameEmail = !string.IsNullOrEmpty(email) && string.Equals(who?.Email, email, StringComparison.OrdinalIgnoreCase);
-            if (samePerson || sameEmail) found.Add(local);
-        }
-        return found;
     }
 
     public async Task Static(HttpContext ctx, string name, string contentType)

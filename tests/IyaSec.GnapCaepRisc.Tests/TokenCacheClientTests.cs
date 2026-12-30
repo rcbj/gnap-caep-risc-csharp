@@ -262,12 +262,14 @@ public partial class ClientTests
         {
             var claims = new JsonObject { ["email"] = "Vi@example.com" };
             if (verified != null) claims["email_verified"] = verified;
-            return new Person { Sub = "urn:uuid:vi", Email = Subjects.VerifiedEmail(claims), Claims = claims };
+            return new Person { Sub = "urn:uuid:vi", Email = "Vi@example.com", Claims = claims };
         }
-        Assert.Equal("Vi@example.com", Of(true).Email);
-        Assert.Equal("Vi@example.com", Of("true").Email);
-        Assert.Null(Of(false).Email);
-        Assert.Null(Of(null).Email);
+        Assert.Equal("Vi@example.com", Of(true).VerifiedEmail);
+        Assert.Null(Of("true").VerifiedEmail);
+        Assert.Null(Of(false).VerifiedEmail);
+        Assert.Null(Of(null).VerifiedEmail);
+        // The claim itself is kept as sent.
+        Assert.Equal("Vi@example.com", Of(false).Email);
         Assert.Null(Sessions.FromPerson("L-v1", Of(false), null).Email);
         Assert.Equal("Vi@example.com", Sessions.FromPerson("L-v2", Of(true), null).Email);
     }

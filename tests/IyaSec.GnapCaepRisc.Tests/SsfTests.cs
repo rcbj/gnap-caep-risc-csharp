@@ -213,6 +213,30 @@ public partial class SsfTests
     }
 
     [Fact]
+    public void AnAccountWideEventNamingABareOpaqueIdEndsThatPersonsSessions()
+    {
+        var state = TxState.Start();
+        var ended = new List<string>();
+        var receiver = new SignalsReceiver(state.Base, (ids, _) => { lock (ended) ended.AddRange(ids); }, new ReceiverOpt
+        {
+            Headers = _ => new Dictionary<string, string> { ["authorization"] = "GNAP app-token" },
+            PollIntervalMs = 60000,
+            Log = new Quiet()
+        });
+        receiver.Start();
+        receiver.Stop();
+        receiver.Track(new TrackedSession { LocalId = "L-p1", Person = "urn:uuid:pia", IdpSession = "urn:uuid:other" });
+        receiver.Track(new TrackedSession { LocalId = "L-p2", Person = "urn:uuid:pia", IdpSession = "IDP-P2" });
+        receiver.Track(new TrackedSession { LocalId = "L-q1", Person = "urn:uuid:quinn", IdpSession = "urn:uuid:pia" });
+        Assert.Equal("urn:uuid:pia", Events.SubjectOf(JsonNode.Parse("""{"format":"opaque","id":"urn:uuid:pia"}"""), state.Base)["person"]);
+        state.Deliver(Events.AccountDisabled, new JsonObject { ["format"] = "opaque", ["id"] = "urn:uuid:pia" }, null, Private);
+        receiver.PollOnce();
+        // The person's sessions, and not a session whose provider id is that value.
+        Assert.Equal(new[] { "L-p1", "L-p2" }, ended.OrderBy(x => x, StringComparer.Ordinal));
+        state.Stop();
+    }
+
+    [Fact]
     public void PollsWithTheGnapTokenAndAcknowledges()
     {
         var state = TxState.Start();

@@ -15,8 +15,10 @@ public sealed class Person
     public string Iss { get; init; }
     public string Uid { get; init; }
     public bool HasUid { get; init; }
-    /// <summary>The <c>email</c> claim, only when <c>email_verified</c> is true (the raw claim stays in <see cref="Claims"/>).</summary>
+    /// <summary>The <c>email</c> claim, as sent.</summary>
     public string Email { get; init; }
+    /// <summary>The <c>email</c> claim only when <c>email_verified</c> is the boolean true; what a tracked session is found by.</summary>
+    public string VerifiedEmail => Subjects.VerifiedEmail(Claims);
     public string Name { get; init; }
     public string PreferredUsername { get; init; }
     public string Sid { get; init; }
@@ -130,7 +132,7 @@ public static class Subjects
         return new Person
         {
             Sub = sub, Claims = claims, AssertionVerified = verified, Iss = iss, Uid = uid, HasUid = hasUid && uid != null || hasUid,
-            Email = VerifiedEmail(claims), Name = JsonUtil.Str(claims["name"]),
+            Email = JsonUtil.Str(claims["email"]), Name = JsonUtil.Str(claims["name"]),
             PreferredUsername = JsonUtil.Str(claims["preferred_username"]),
             Sid = JsonUtil.Str(claims["sid"]) ?? JsonUtil.Str(claims["session_id"]),
             Acr = JsonUtil.Str(claims["acr"]),
@@ -138,15 +140,13 @@ public static class Subjects
         };
     }
 
-    // An address is used only when the provider says it verified it: a
-    // boolean true, or the string "true" some providers send.
+    // An address is used only when the provider says it verified it: the
+    // boolean true, and nothing else (not the string "true").
     internal static string VerifiedEmail(JsonObject claims)
     {
         var verified = claims?["email_verified"];
-        if (verified == null) return null;
-        var yes = verified.GetValueKind() == System.Text.Json.JsonValueKind.True ||
-            (verified.GetValueKind() == System.Text.Json.JsonValueKind.String && verified.GetValue<string>() == "true");
-        return yes ? JsonUtil.Str(claims["email"]) : null;
+        if (verified == null || verified.GetValueKind() != System.Text.Json.JsonValueKind.True) return null;
+        return JsonUtil.Str(claims["email"]);
     }
 
     static JsonObject Find(JsonArray list, string format, string field)

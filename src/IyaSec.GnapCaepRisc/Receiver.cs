@@ -235,8 +235,6 @@ public sealed class SignalsReceiver
         if (dropped) log.Warn("ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest");
     }
 
-    // One sender at a time: a caller that finds another sending leaves its
-    // calls to that one, which drains until the queue is empty.
     // One sender at a time; a second caller returns at once (Monitor.TryEnter).
     // The sender sends what was queued when it started, then one more pass of
     // what was queued meanwhile, so no caller is held by an endless stream;

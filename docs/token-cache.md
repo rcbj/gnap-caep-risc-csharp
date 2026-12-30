@@ -52,9 +52,7 @@ The library never changes the host process by itself. `TokenCacheHardening.Disab
 
 **Subject calls are ordered.** `Track`, `Untrack` and an event that ends sessions queue their Add/Remove Subject calls under one lock, and one sender sends them in order, each decided against the sessions tracked when it is sent, so a Remove is never sent while the person has a tracked session. The sender sends what was queued when it started and one more pass; a second caller never waits behind it.
 
-**An email is used for matching only when verified.** A person's `Email`, and so the address a tracked session can be found by, is the `email` claim only when `email_verified` is true.
+**An email is used for matching only when verified.** A tracked session is found by its address only when the ID token's `email_verified` is the boolean `true`. `Person.Email` is the `email` claim as sent; `Person.VerifiedEmail` is it only when verified.
 
-**An account-wide event that names only a provider session** ends every session of the people who own that provider session's sessions, and that provider session's own sessions. Only session-revoked narrows to the session it names.
-
-**An account-wide event naming only a provider session** ends every session of the people who own that provider session's sessions, and only that provider session's sessions when none has a known owner. Only session-revoked narrows to the session.
+**An account-wide event that names only a provider session** ends every session of the people who own that provider session's sessions, and that provider session's own sessions. A bare opaque subject names the person, never a session. Only session-revoked narrows to the session it names.
 
